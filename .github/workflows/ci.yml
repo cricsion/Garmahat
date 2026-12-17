@@ -1,0 +1,275 @@
+# CI/CD — PLAN §H.3: Lint & Typecheck -> Unit/Build checks ->
+# SAM Build & Deploy Staging -> race_test vs Staging -> SAM Deploy Prod.
+#
+# Deploy jobs require the repo secrets AWS_ACCESS_KEY_ID and
+# AWS_SECRET_ACCESS_KEY. Secrets cannot be tested in a job `if:` condition,
+# so the deploy jobs are gated to pushes to main only; if those secrets are
+# absent the jobs fail at configure-aws-credentials instead of deploying.
+# That fail-fast behavior is intentional (best-effort until secrets exist).
+
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+
+# Cancel superseded runs per ref. Deploy jobs are additionally serialized
+# via `needs` (deploy-prod needs deploy-staging, which needs race-local)
+# and only run on pushes to main.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  # Never cancel an in-flight deploy on main; PR runs may cancel each other.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Typecheck & build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run check
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Typecheck web
+        run: npm run check:web
+
+      - name: Build
+        run: npm run build
+
+  race-local:
+    name: Race test (local server)
+    needs: check
+    runs-on: ubuntu-latest
+    env:
+      PORT: "3001"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Start server, wait for health, and run the race test
+        run: |
+          set -u
+          PORT=3001 npm start > server.log 2>&1 &
+          SERVER_PID=$!
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          echo "Waiting for http://localhost:3001/v1/health ..."
+          healthy=""
+          for i in $(seq 1 30); do
+            if curl -fsS -H "Authorization: Bearer demo-volunteer" http://localhost:3001/v1/health; then
+              healthy="yes"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$healthy" ]; then
+            echo "Local server did not become healthy within ~60s" >&2
+            cat server.log >&2 || true
+            exit 1
+          fi
+
+          set +e
+          API_URL=http://localhost:3001 BEARER_TOKEN=demo-volunteer npm run test:race
+          race_status=$?
+          set -e
+          if [ "$race_status" -ne 0 ]; then
+            echo "Race test failed with exit code $race_status" >&2
+            cat server.log >&2 || true
+            exit "$race_status"
+          fi
+
+  deploy-staging:
+    name: SAM deploy staging & race test
+    needs: race-local
+    # Secrets cannot be checked in an `if:` condition, so gate on the event
+    # and use the staging environment: only pushes to main deploy.
+    # Requires AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repo secrets.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      AWS_REGION: ap-southeast-2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-southeast-2
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: SAM build
+        run: sam build
+
+      - name: SAM deploy to staging
+        # Explicit flags (non-interactive): samconfig.toml `default` is prod,
+        # so staging overrides stack/prefix/Stage here instead.
+        run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true" --region ap-southeast-2 --no-confirm-changeset
+
+      - name: Capture staging stack outputs
+        id: staging-outputs
+        run: |
+          API_URL_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          USER_POOL_ID_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+          USER_POOL_CLIENT_ID_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text)
+          : "${API_URL_VALUE:?Empty ApiUrl stack output}"
+          : "${USER_POOL_ID_VALUE:?Empty UserPoolId stack output}"
+          : "${USER_POOL_CLIENT_ID_VALUE:?Empty UserPoolClientId stack output}"
+          echo "api-url=$API_URL_VALUE" >> "$GITHUB_OUTPUT"
+          echo "user-pool-id=$USER_POOL_ID_VALUE" >> "$GITHUB_OUTPUT"
+          echo "user-pool-client-id=$USER_POOL_CLIENT_ID_VALUE" >> "$GITHUB_OUTPUT"
+          echo "API_URL=$API_URL_VALUE" >> "$GITHUB_ENV"
+          echo "COGNITO_USER_POOL_ID=$USER_POOL_ID_VALUE" >> "$GITHUB_ENV"
+          echo "COGNITO_CLIENT_ID=$USER_POOL_CLIENT_ID_VALUE" >> "$GITHUB_ENV"
+
+      - name: Seed staging demo data
+        env:
+          TABLE_NAME: GarmahatCore-staging
+          AWS_REGION: ap-southeast-2
+        run: npm run seed
+
+      - name: Mint staging volunteer token
+        env:
+          COGNITO_USER_POOL_ID: ${{ steps.staging-outputs.outputs.user-pool-id }}
+          COGNITO_CLIENT_ID: ${{ steps.staging-outputs.outputs.user-pool-client-id }}
+          AWS_REGION: ap-southeast-2
+        run: |
+          # Script prints `# role` comment lines, then the volunteer token
+          # first (followed by a coordinator token): keep the first token line.
+          # Mask EVERY token the script prints (three demo users now).
+          while IFS= read -r TOK; do echo "::add-mask::$TOK"; done < <(node scripts/get_demo_token.mjs | grep -v '^#')
+          TOKEN=$(node scripts/get_demo_token.mjs | grep -v '^#' | head -1)
+          if [ -z "$TOKEN" ]; then
+            echo "Failed to mint a staging demo token" >&2
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "BEARER_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Run race test against staging
+        env:
+          API_URL: ${{ steps.staging-outputs.outputs.api-url }}
+          BEARER_TOKEN: ${{ env.BEARER_TOKEN }}
+        run: npm run test:race
+
+      - name: Build frontend against staging API and sync to S3
+        env:
+          VITE_API_URL: ${{ steps.staging-outputs.outputs.api-url }}
+        run: |
+          npm run build:web
+          BUCKET=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='WebsiteBucket'].OutputValue" --output text)
+          if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then echo "No WebsiteBucket output (EnableWebsite=false) - skipping SPA sync"; exit 0; fi
+          # Hashed Vite assets: immutable year-long cache (PLAN D); index.html: revalidate.
+          aws s3 sync frontend-dist "s3://$BUCKET" --region ap-southeast-2 --delete --exclude index.html \
+            --cache-control "max-age=31536000, immutable"
+          aws s3 cp frontend-dist/index.html "s3://$BUCKET/index.html" --region ap-southeast-2 \
+            --cache-control "no-cache"
+
+  deploy-prod:
+    name: SAM deploy prod
+    needs: deploy-staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: ap-southeast-2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-southeast-2
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: SAM build
+        run: sam build
+
+      - name: SAM deploy to prod
+        # Uses samconfig.toml [default.deploy]: stack garmahat, ap-southeast-2,
+        # Stage=prod. Runs only after the staging race test has passed.
+        run: sam deploy --config-env default --no-confirm-changeset
+
+      - name: Build frontend against prod API and sync to S3
+        run: |
+          API_URL_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          BUCKET=$(aws cloudformation describe-stacks --stack-name garmahat --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='WebsiteBucket'].OutputValue" --output text)
+          if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then echo "No WebsiteBucket output (EnableWebsite=false) - skipping SPA sync"; exit 0; fi
+          VITE_API_URL="$API_URL_VALUE" npm run build:web
+          # Hashed Vite assets: immutable year-long cache (PLAN D); index.html: revalidate.
+          aws s3 sync frontend-dist "s3://$BUCKET" --region ap-southeast-2 --delete --exclude index.html \
+            --cache-control "max-age=31536000, immutable"
+          aws s3 cp frontend-dist/index.html "s3://$BUCKET/index.html" --region ap-southeast-2 \
+            --cache-control "no-cache"

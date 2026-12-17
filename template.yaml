@@ -1,0 +1,1701 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Garmahat - fault-tolerant winter relief dispatch. Deploys to ap-southeast-2 (Sydney) in this account. Real Cognito JWT auth; demo auth/reset are parameter-gated and default off.
+Parameters:
+  TableName:
+    Type: String
+    Default: GarmahatCore
+    AllowedPattern: '^[A-Za-z0-9_.-]{3,255}$'
+    Description: DynamoDB table name (use a distinct name for staging to share one account).
+  Stage:
+    Type: String
+    Default: prod
+    Description: Deployment stage, used in resource names.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address subscribed to the CoordinatorAlerts SNS topic
+      for CloudWatch alarm notifications. Leave empty for no subscription.
+  AllowDemoAuth:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+    - 'true'
+    - 'false'
+    Description: Honor X-Demo-User-Id / X-Demo-Role headers (still behind the Cognito
+      JWT authorizer) for multi-actor demos and tests. Keep 'false' for production.
+  AllowDemoReset:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+    - 'true'
+    - 'false'
+    Description: Expose POST /v1/seed for demo resets (still requires a valid Cognito
+      JWT). Keep 'false' for production-clean deployments.
+  EnableReservedConcurrency:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+    - 'true'
+    - 'false'
+    Description: "Set Lambda reserved concurrency (bulkheads per PLAN \xA7F). Disable\
+      \ in accounts whose Lambda concurrency limit can't spare the reservations."
+  EnableWebsite:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+    - 'true'
+    - 'false'
+    Description: Deploy the S3+CloudFront SPA hosting. Set 'false' in accounts where
+      CloudFront creation is unavailable (e.g. unverified new accounts).
+Conditions:
+  HasDemoReset: !Equals [!Ref AllowDemoReset, 'true']
+  HasNotificationEmail:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: NotificationEmail
+      - ''
+  HasWebsite:
+    Fn::Equals:
+    - Ref: EnableWebsite
+    - 'true'
+  HasReservedConcurrency:
+    Fn::Equals:
+    - Ref: EnableReservedConcurrency
+    - 'true'
+Globals:
+  Function:
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref TableName
+        ALLOW_DEMO_AUTH:
+          Ref: AllowDemoAuth
+        ALLOW_DEMO_RESET: 'false'
+        STAGE:
+          Ref: Stage
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName:
+        Fn::Sub: garmahat-${Stage}
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      DeletionProtection: ACTIVE
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      AutoVerifiedAttributes:
+      - email
+      UsernameConfiguration:
+        CaseSensitive: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+        - Name: verified_email
+          Priority: 1
+      Schema:
+      - Name: email
+        AttributeDataType: String
+        Mutable: true
+        Required: true
+      - Name: name
+        AttributeDataType: String
+        Mutable: true
+        Required: false
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId:
+        Ref: UserPool
+      ClientName:
+        Fn::Sub: garmahat-${Stage}-web
+      GenerateSecret: false
+      ExplicitAuthFlows:
+      - ALLOW_USER_PASSWORD_AUTH
+      - ALLOW_USER_SRP_AUTH
+      - ALLOW_REFRESH_TOKEN_AUTH
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      PreventUserExistenceErrors: ENABLED
+      SupportedIdentityProviders:
+      - COGNITO
+  VolunteerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId:
+        Ref: UserPool
+      GroupName: VOLUNTEER
+      Description: Field volunteers - claim bundles, pickup, dropoff
+      Precedence: 1
+  CoordinatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId:
+        Ref: UserPool
+      GroupName: COORDINATOR
+      Description: Hub coordinators - shelter demand, alerts, leases
+      Precedence: 2
+  GarmahatCore:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+      - AttributeName: PK
+        AttributeType: S
+      - AttributeName: SK
+        AttributeType: S
+      - AttributeName: GSI1PK
+        AttributeType: S
+      - AttributeName: GSI1SK
+        AttributeType: S
+      - AttributeName: GSI2PK
+        AttributeType: S
+      - AttributeName: GSI2SK
+        AttributeType: S
+      KeySchema:
+      - AttributeName: PK
+        KeyType: HASH
+      - AttributeName: SK
+        KeyType: RANGE
+      GlobalSecondaryIndexes:
+      - IndexName: GSI1
+        KeySchema:
+        - AttributeName: GSI1PK
+          KeyType: HASH
+        - AttributeName: GSI1SK
+          KeyType: RANGE
+        Projection:
+          ProjectionType: ALL
+      - IndexName: GSI2
+        KeySchema:
+        - AttributeName: GSI2PK
+          KeyType: HASH
+        - AttributeName: GSI2SK
+          KeyType: RANGE
+        Projection:
+          ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      TimeToLiveSpecification:
+        AttributeName: ttlEpoch
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+      Tags:
+      - Key: Environment
+        Value:
+          Ref: Stage
+  CoordinatorAlerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName:
+        Fn::Sub: garmahat-coordinator-alerts-${Stage}
+      DisplayName: Garmahat Coordinator Alerts
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+      - Key: Environment
+        Value:
+          Ref: Stage
+  CoordinatorEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn:
+        Ref: CoordinatorAlerts
+      Protocol: email
+      Endpoint:
+        Ref: NotificationEmail
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName:
+        Fn::Sub: garmahat-stream-dlq-${Stage}
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 60
+      KmsMasterKeyId: alias/aws/sqs
+      Tags:
+      - Key: Environment
+        Value:
+          Ref: Stage
+  QueryHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-query-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+      - PolicyName: GarmahatQueryRead
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: QueryHandlerTableRead
+            Effect: Allow
+            Action:
+            - dynamodb:Query
+            - dynamodb:GetItem
+            - dynamodb:Scan
+            Resource:
+            - Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+            - Fn::Sub: ${GarmahatCore.Arn}/index/*
+          - Sid: QueryHandlerShelterPatchWrite
+            Effect: Allow
+            Action:
+            - dynamodb:UpdateItem
+            - dynamodb:PutItem
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+          - !If
+            - HasDemoReset
+            - Sid: QueryHandlerDemoReset
+              Effect: Allow
+              Action:
+              - dynamodb:BatchWriteItem
+              - dynamodb:DeleteItem
+              - dynamodb:PutItem
+              Resource:
+                Fn::GetAtt:
+                - GarmahatCore
+                - Arn
+            - !Ref 'AWS::NoValue'
+          - Sid: QueryHandlerDlqPeek
+            Effect: Allow
+            Action:
+            - sqs:GetQueueAttributes
+            - sqs:ReceiveMessage
+            Resource:
+              Fn::GetAtt:
+              - DeadLetterQueue
+              - Arn
+  ClaimCommandRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-claim-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+      - PolicyName: GarmahatClaimDynamoDB
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: ClaimTableRead
+            Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:Query
+            - dynamodb:Scan
+            Resource:
+            - Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+            - Fn::Sub: ${GarmahatCore.Arn}/index/*
+          - Sid: ClaimTableTransactWrite
+            Effect: Allow
+            Action:
+            - dynamodb:ConditionCheckItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+  LifecycleCommandRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-lifecycle-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+      - PolicyName: GarmahatLifecycleDynamoDB
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: LifecycleTableRead
+            Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:Query
+            - dynamodb:Scan
+            Resource:
+            - Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+            - Fn::Sub: ${GarmahatCore.Arn}/index/*
+          - Sid: LifecycleTableTransactWrite
+            Effect: Allow
+            Action:
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+          - Sid: LifecycleRearmWatchdog
+            Effect: Allow
+            Action:
+            - states:StartExecution
+            Resource: !Ref LeaseWatchdogStateMachine
+          - Sid: LifecycleDescribeWatchdogExecution
+            Effect: Allow
+            Action:
+            - states:DescribeExecution
+            Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:garmahat-lease-watchdog-${Stage}:*'
+          - Sid: LifecycleDlqReplay
+            Effect: Allow
+            Action:
+            - sqs:ReceiveMessage
+            - sqs:DeleteMessage
+            - sqs:SendMessage
+            - sqs:GetQueueAttributes
+            - sqs:ChangeMessageVisibility
+            Resource:
+              Fn::GetAtt:
+              - DeadLetterQueue
+              - Arn
+  LeaseRollbackRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-rollback-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+      - PolicyName: GarmahatRollbackDynamoDB
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: RollbackTableRead
+            Effect: Allow
+            Action:
+            - dynamodb:GetItem
+            - dynamodb:Query
+            - dynamodb:Scan
+            Resource:
+            - Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+            - Fn::Sub: ${GarmahatCore.Arn}/index/*
+          - Sid: RollbackTableTransactWrite
+            Effect: Allow
+            Action:
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+          - Sid: RollbackNotifyCoordinator
+            Effect: Allow
+            Action:
+            - sns:Publish
+            Resource:
+              Ref: CoordinatorAlerts
+          - Sid: RollbackRouteFailedAlertToDlq
+            Effect: Allow
+            Action:
+            - sqs:SendMessage
+            Resource:
+              Fn::GetAtt:
+              - DeadLetterQueue
+              - Arn
+  StreamRelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-stream-relay-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+      - PolicyName: GarmahatStreamRelay
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: StreamRelayReadTableStream
+            Effect: Allow
+            Action:
+            - dynamodb:GetRecords
+            - dynamodb:GetShardIterator
+            - dynamodb:DescribeStream
+            - dynamodb:ListStreams
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - StreamArn
+          - Sid: StreamRelayStartLeaseWatchdog
+            Effect: Allow
+            Action:
+            - states:StartExecution
+            Resource:
+              Ref: LeaseWatchdogStateMachine
+          - Sid: StreamRelayStopWatchdogExecution
+            Effect: Allow
+            Action:
+            - states:StopExecution
+            - states:DescribeExecution
+            Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:garmahat-lease-watchdog-${Stage}:*'
+          - Sid: StreamRelayUpdateClaimExecution
+            Effect: Allow
+            Action:
+            - dynamodb:UpdateItem
+            Resource:
+              Fn::GetAtt:
+              - GarmahatCore
+              - Arn
+          - Sid: StreamRelaySendToDlq
+            Effect: Allow
+            Action:
+            - sqs:SendMessage
+            Resource:
+              Fn::GetAtt:
+              - DeadLetterQueue
+              - Arn
+  LeaseWatchdogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        Fn::Sub: garmahat-lease-watchdog-${Stage}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: states.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: GarmahatLeaseWatchdogInvokeRollback
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Sid: LeaseWatchdogInvokeRollback
+            Effect: Allow
+            Action:
+            - lambda:InvokeFunction
+            Resource:
+              Fn::GetAtt:
+              - LeaseRollbackFunction
+              - Arn
+          - Sid: LeaseWatchdogXRay
+            Effect: Allow
+            Action:
+            - xray:PutTraceSegments
+            - xray:PutTelemetryRecords
+            - xray:GetSamplingRules
+            - xray:GetSamplingTargets
+            Resource: '*'
+  LeaseWatchdogStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName:
+        Fn::Sub: garmahat-lease-watchdog-${Stage}
+      RoleArn:
+        Fn::GetAtt:
+        - LeaseWatchdogRole
+        - Arn
+      DefinitionString:
+        Fn::Sub:
+          - |
+            {
+              "Comment": "Garmahat v4 dynamic lease watchdog: Wait(TimestampPath) -> CheckOrRollbackLease -> Choice loop",
+              "StartAt": "WaitUntilLeaseExpiry",
+              "States": {
+                "WaitUntilLeaseExpiry": {
+                  "Type": "Wait",
+                  "TimestampPath": "$.checkAt",
+                  "Next": "CheckOrRollbackLease"
+                },
+                "CheckOrRollbackLease": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "Parameters": {
+                    "FunctionName": "${RollbackArn}",
+                    "Payload": {
+                      "mode": "CHECK_AND_ROLLBACK",
+                      "claimId.$": "$.claimId",
+                      "loopCount.$": "$.loopCount"
+                    }
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "States.TaskFailed",
+                        "Lambda.ServiceException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2.0,
+                      "JitterStrategy": "FULL"
+                    }
+                  ],
+                  "ResultSelector": {
+                    "action.$": "$.Payload.action",
+                    "checkAt.$": "$.Payload.checkAt",
+                    "loopCount.$": "$.Payload.loopCount"
+                  },
+                  "ResultPath": "$.result",
+                  "Next": "EvaluateLeaseOutcome"
+                },
+                "EvaluateLeaseOutcome": {
+                  "Type": "Choice",
+                  "Choices": [
+                    {
+                      "And": [
+                        {
+                          "Variable": "$.result.action",
+                          "StringEquals": "WAIT_AGAIN"
+                        },
+                        {
+                          "Variable": "$.result.loopCount",
+                          "NumericLessThanEquals": 2
+                        }
+                      ],
+                      "Next": "PrepareNextWait"
+                    }
+                  ],
+                  "Default": "Done"
+                },
+                "PrepareNextWait": {
+                  "Type": "Pass",
+                  "Parameters": {
+                    "claimId.$": "$.claimId",
+                    "checkAt.$": "$.result.checkAt",
+                    "loopCount.$": "$.result.loopCount"
+                  },
+                  "Next": "WaitUntilLeaseExpiry"
+                },
+                "Done": {
+                  "Type": "Succeed"
+                }
+              }
+            }
+          - RollbackArn: !GetAtt LeaseRollbackFunction.Arn
+      TracingConfiguration:
+        Enabled: true
+      Tags:
+      - Key: Environment
+        Value:
+          Ref: Stage
+  QueryHandlerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildProperties:
+        Target: es2022
+      SamResourceId: QueryHandlerFunction
+    Properties:
+      FunctionName:
+        Fn::Sub: garmahat-query-${Stage}
+      CodeUri: ./build
+      Handler: lambdas/query.handler
+      Runtime: nodejs24.x
+      Architectures:
+      - x86_64
+      MemorySize: 512
+      Timeout: 15
+      ReservedConcurrentExecutions:
+        Fn::If:
+        - HasReservedConcurrency
+        - 200
+        - Ref: AWS::NoValue
+      Role:
+        Fn::GetAtt:
+        - QueryHandlerRole
+        - Arn
+      Environment:
+        Variables:
+          ALLOW_DEMO_RESET:
+            Ref: AllowDemoReset
+          DLQ_URL:
+            Ref: DeadLetterQueue
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms:
+        - Ref: QueryErrorsAlarm
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/health
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        SeedDemo:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/seed
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListHubs:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/hubs
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListBundles:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/hubs/{hubId}/bundles
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListShelters:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/shelters
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        GetShelter:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/shelters/{shelterId}
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        PatchShelter:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/shelters/{shelterId}
+            Method: PATCH
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListClaims:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        GetClaim:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        RerouteOptions:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/reroute-options
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListAudit:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/audit
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        SystemInvariant:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/system/invariant
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        Snapshot:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/snapshot
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DispatchRecommendations:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/dispatch/recommendations
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        OpsDlq:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/ops/dlq
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        OpsMetrics:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/ops/metrics
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListTransfers:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/transfers
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AuditVerify:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/audit/verify
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        SystemTimeline:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/system/timeline
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ListAlerts:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/alerts
+            Method: GET
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+  ClaimCommandFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildProperties:
+        Target: es2022
+      SamResourceId: ClaimCommandFunction
+    Properties:
+      FunctionName:
+        Fn::Sub: garmahat-claim-${Stage}
+      CodeUri: ./build
+      Handler: lambdas/claim.handler
+      Runtime: nodejs24.x
+      Architectures:
+      - x86_64
+      MemorySize: 512
+      Timeout: 5
+      ReservedConcurrentExecutions:
+        Fn::If:
+        - HasReservedConcurrency
+        - 100
+        - Ref: AWS::NoValue
+      Role:
+        Fn::GetAtt:
+        - ClaimCommandRole
+        - Arn
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms:
+        - Ref: ClaimErrorsAlarm
+      Events:
+        CreateClaim:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+  LifecycleCommandFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildProperties:
+        Target: es2022
+      SamResourceId: LifecycleCommandFunction
+    Properties:
+      FunctionName:
+        Fn::Sub: garmahat-lifecycle-${Stage}
+      CodeUri: ./build
+      Handler: lambdas/lifecycle.handler
+      Runtime: nodejs24.x
+      Architectures:
+      - x86_64
+      MemorySize: 512
+      Timeout: 5
+      Role:
+        Fn::GetAtt:
+        - LifecycleCommandRole
+        - Arn
+      Environment:
+        Variables:
+          LEASE_WATCHDOG_ARN: !Ref LeaseWatchdogStateMachine
+          DLQ_URL:
+            Ref: DeadLetterQueue
+          ALLOW_DEMO_RESET:
+            Ref: AllowDemoReset
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms:
+        - Ref: LifecycleErrorsAlarm
+      Events:
+        ClaimPickup:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/pickup
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimDropoff:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/dropoff
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimExtend:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/extend
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        TransferDispatch:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/transfers
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        TransferReceive:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/transfers/{transferId}/receive
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        TransferCancel:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/transfers/{transferId}/cancel
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ShelterClose:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/shelters/{shelterId}/close
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ShelterReopen:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/shelters/{shelterId}/reopen
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AuditSimulateTamper:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/ops/audit/simulate-tamper
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        SystemConfig:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/system/config
+            Method: PATCH
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimCancel:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/cancel
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        HandoffInitiate:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/handoff/initiate
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        HandoffAccept:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/handoff/accept
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DlqReplay:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/ops/dlq/replay
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        DlqInjectFault:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/ops/dlq/inject-fault
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimReroute:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/reroute
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimReassignRemainder:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/reassign-remainder
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        ClaimReturnRemainder:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/claims/{claimId}/return-remainder
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        CreateBundle:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/hubs/{hubId}/bundles
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+        RestockBundle:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: GarmahatApi
+            Path: /v1/hubs/{hubId}/bundles/{bundleId}/restock
+            Method: POST
+            TimeoutInMillis: 10000
+            RouteSettings:
+              ThrottlingRateLimit: 500
+              ThrottlingBurstLimit: 1000
+            Auth:
+              Authorizer: CognitoAuthorizer
+  LeaseRollbackFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildProperties:
+        Target: es2022
+      SamResourceId: LeaseRollbackFunction
+    Properties:
+      FunctionName:
+        Fn::Sub: garmahat-rollback-${Stage}
+      CodeUri: ./build
+      Handler: lambdas/rollback.handler
+      Runtime: nodejs24.x
+      Architectures:
+      - x86_64
+      MemorySize: 512
+      Timeout: 15
+      ReservedConcurrentExecutions:
+        Fn::If:
+        - HasReservedConcurrency
+        - 50
+        - Ref: AWS::NoValue
+      Role:
+        Fn::GetAtt:
+        - LeaseRollbackRole
+        - Arn
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN:
+            Ref: CoordinatorAlerts
+          DLQ_URL:
+            Ref: DeadLetterQueue
+  StreamRelayFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildProperties:
+        Target: es2022
+      SamResourceId: StreamRelayFunction
+    Properties:
+      FunctionName:
+        Fn::Sub: garmahat-stream-relay-${Stage}
+      CodeUri: ./build
+      Handler: lambdas/streamRelay.handler
+      Runtime: nodejs24.x
+      Architectures:
+      - x86_64
+      MemorySize: 512
+      Timeout: 30
+      Role:
+        Fn::GetAtt:
+        - StreamRelayRole
+        - Arn
+      Environment:
+        Variables:
+          LEASE_WATCHDOG_ARN:
+            Ref: LeaseWatchdogStateMachine
+      Events:
+        ClaimStream:
+          Type: DynamoDB
+          Properties:
+            Stream:
+              Fn::GetAtt:
+              - GarmahatCore
+              - StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            MaximumRetryAttempts: 3
+            BisectBatchOnFunctionError: true
+            DestinationConfig:
+              OnFailure:
+                Type: SQS
+                Destination:
+                  Fn::GetAtt:
+                  - DeadLetterQueue
+                  - Arn
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        Fn::Sub: /aws/apigw/garmahat-${Stage}-access
+      RetentionInDays: 30
+  GarmahatApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+        - '*'
+        AllowMethods:
+        - GET
+        - POST
+        - PATCH
+        - OPTIONS
+        AllowHeaders:
+        - Authorization
+        - Content-Type
+        - Idempotency-Key
+        - If-None-Match
+        - X-Demo-User-Id
+        - X-Demo-Role
+        - X-Correlation-Id
+        MaxAge: 300
+        ExposeHeaders:
+        - ETag
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            JwtConfiguration:
+              issuer:
+                Fn::Sub: https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+              - Ref: UserPoolClient
+            IdentitySource: $request.header.Authorization
+      AccessLogSettings:
+        DestinationArn:
+          Fn::GetAtt:
+          - ApiAccessLogGroup
+          - Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationErrorMessage":"$context.integrationErrorMessage"}'
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: garmahat-${Stage}-dlq-messages
+      AlarmDescription: StreamRelay DLQ has visible messages - outbox/rollback may
+        be broken.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+      - Name: QueueName
+        Value:
+          Fn::GetAtt:
+          - DeadLetterQueue
+          - QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Fn::If:
+        - HasNotificationEmail
+        - Ref: CoordinatorAlerts
+        - Ref: AWS::NoValue
+  ClaimErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: garmahat-${Stage}-claim-lambda-errors
+      AlarmDescription: ClaimCommand Lambda errors - canary rollback trigger (avoids
+        the API-alarm circular dependency).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+      - Name: FunctionName
+        Value:
+          Ref: ClaimCommandFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  QueryErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub garmahat-${Stage}-query-lambda-errors
+      AlarmDescription: QueryHandlerFunction errors - canary rollback trigger.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref QueryHandlerFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  LifecycleErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub garmahat-${Stage}-lifecycle-lambda-errors
+      AlarmDescription: LifecycleCommandFunction errors - canary rollback trigger.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LifecycleCommandFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: garmahat-${Stage}-api-5xx-rate
+      AlarmDescription: HTTP API 5xx error rate above 1% for 2 consecutive minutes
+        (PLAN H.1); paging alarm (code-deploy canaries use the per-function Lambda Errors alarms).
+      Metrics:
+      - Id: m_5xx
+        MetricStat:
+          Metric:
+            Namespace: AWS/ApiGateway
+            MetricName: 5xx
+            Dimensions:
+            - Name: ApiId
+              Value:
+                Ref: GarmahatApi
+            - Name: Stage
+              Value: $default
+          Stat: Sum
+          Period: 60
+        ReturnData: false
+      - Id: m_count
+        MetricStat:
+          Metric:
+            Namespace: AWS/ApiGateway
+            MetricName: Count
+            Dimensions:
+            - Name: ApiId
+              Value:
+                Ref: GarmahatApi
+            - Name: Stage
+              Value: $default
+          Stat: Sum
+          Period: 60
+        ReturnData: false
+      - Id: e_5xx_rate
+        Expression: (m_5xx / m_count) * 100
+        Label: 5xxErrorRatePercent
+        ReturnData: true
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Fn::If:
+        - HasNotificationEmail
+        - Ref: CoordinatorAlerts
+        - Ref: AWS::NoValue
+  ClaimLatencyP99Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: garmahat-${Stage}-api-latency-p99
+      AlarmDescription: Warning - HTTP API p99 latency above 500ms.
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+      - Name: ApiId
+        Value:
+          Ref: GarmahatApi
+      - Name: Stage
+        Value: $default
+      ExtendedStatistic: p99
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Fn::If:
+        - HasNotificationEmail
+        - Ref: CoordinatorAlerts
+        - Ref: AWS::NoValue
+  ClaimConflictRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: garmahat-${Stage}-claim-conflict-rate
+      AlarmDescription: 'Informational only (no actions): Garmahat/Dispatch Conflict409
+        EMF metric emitted from Lambda logs indicating claim conflicts.'
+      Namespace: Garmahat/Dispatch
+      MetricName: Conflict409
+      Dimensions:
+      - Name: Stage
+        Value:
+          Ref: Stage
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  WebsiteBucket:
+    Condition: HasWebsite
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: garmahat-website-${Stage}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+  WebsiteOAC:
+    Condition: HasWebsite
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name:
+          Fn::Sub: garmahat-website-oac-${Stage}
+        Description: OAC for the Garmahat SPA bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  WebsiteDistribution:
+    Condition: HasWebsite
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment:
+          Fn::Sub: Garmahat ${Stage} SPA
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+        - Id: S3Origin
+          DomainName:
+            Fn::GetAtt:
+            - WebsiteBucket
+            - RegionalDomainName
+          OriginAccessControlId:
+            Ref: WebsiteOAC
+          S3OriginConfig:
+            OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+          - GET
+          - HEAD
+          - OPTIONS
+          CachedMethods:
+          - GET
+          - HEAD
+          Compress: true
+          CachePolicyId: 658327ea-f89d-48d2-b4de-ff5f8a09c861
+        CustomErrorResponses:
+        - ErrorCode: 403
+          ResponseCode: 200
+          ResponsePagePath: /index.html
+          ErrorCachingMinTTL: 0
+        - ErrorCode: 404
+          ResponseCode: 200
+          ResponsePagePath: /index.html
+          ErrorCachingMinTTL: 0
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+      Tags:
+      - Key: Environment
+        Value:
+          Ref: Stage
+  WebsiteBucketPolicy:
+    Condition: HasWebsite
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Sid: AllowCloudFrontOACRead
+          Effect: Allow
+          Principal:
+            Service: cloudfront.amazonaws.com
+          Action: s3:GetObject
+          Resource:
+            Fn::Sub: arn:aws:s3:::${WebsiteBucket}/*
+          Condition:
+            StringEquals:
+              AWS:SourceArn:
+                Fn::Sub: arn:aws:cloudfront::${AWS::AccountId}:distribution/${WebsiteDistribution}
+Outputs:
+  ApiUrl:
+    Description: Base URL of the Garmahat HTTP API ($default stage)
+    Value:
+      Fn::Sub: https://${GarmahatApi}.execute-api.${AWS::Region}.amazonaws.com
+  WebsiteBucket:
+    Description: S3 bucket holding the SPA build (empty when EnableWebsite=false)
+    Condition: HasWebsite
+    Value:
+      Ref: WebsiteBucket
+  WebsiteDistributionDomain:
+    Description: CloudFront domain serving the SPA (empty when EnableWebsite=false)
+    Condition: HasWebsite
+    Value:
+      Fn::GetAtt:
+      - WebsiteDistribution
+      - DomainName
+  DemoAuthNote:
+    Description: Auth is real Cognito JWT; mint demo-user tokens with scripts/get_demo_token.mjs
+    Value: scripts/get_demo_token.mjs
+  UserPoolId:
+    Description: Cognito user pool ID
+    Value:
+      Ref: UserPool
+  UserPoolClientId:
+    Description: Cognito user pool app client ID (JWT audience)
+    Value:
+      Ref: UserPoolClient
+  TableName:
+    Description: DynamoDB single table
+    Value:
+      Ref: GarmahatCore
+  LeaseWatchdogStateMachineArn:
+    Description: Step Functions lease watchdog ARN
+    Value:
+      Ref: LeaseWatchdogStateMachine
+  CoordinatorAlertsTopicArn:
+    Description: SNS topic for coordinator alerts
+    Value:
+      Ref: CoordinatorAlerts

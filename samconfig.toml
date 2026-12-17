@@ -1,0 +1,10 @@
+version = 0.1
+
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "garmahat"
+region = "ap-southeast-2"
+s3_prefix = "garmahat"
+resolve_s3 = true
+capabilities = "CAPABILITY_NAMED_IAM"
+parameter_overrides = "Stage=prod EnableWebsite=false EnableReservedConcurrency=false"
