@@ -1,0 +1,50 @@
+{
+  "name": "garmahat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Garmahat \u2014 fault-tolerant winter relief dispatch engine (PLAN.md)",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:server": "rm -rf build && tsc -p tsconfig.json && cp package.json build/package.json",
+    "build:web": "vite build",
+    "build": "npm run build:server && vite build",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "dev:server": "tsx src/server.ts",
+    "dev:web": "vite",
+    "start": "node build/server.js",
+    "test:race": "node tests/race_test.mjs",
+    "seed": "npm run build:server && node scripts/seed.mjs",
+    "db:create-table": "node scripts/create-table.mjs",
+    "dev": "concurrently -k -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
+    "test:chaos": "node tests/chaos_suite.mjs",
+    "test:unit": "npm run build:server && node tests/unit_test.mjs",
+    "check:web": "tsc -p tsconfig.web.json"
+  },
+  "dependencies": {
+    "@aws-lambda-powertools/logger": "^2.37.0",
+    "@aws-sdk/client-dynamodb": "^3.1192.0",
+    "@aws-sdk/client-sfn": "^3.1192.0",
+    "@aws-sdk/client-sns": "^3.1192.0",
+    "@aws-sdk/client-sqs": "^3.1193.0",
+    "@aws-sdk/lib-dynamodb": "^3.1192.0",
+    "@aws-sdk/node-http-handler": "^3.370.0",
+    "@aws-sdk/util-dynamodb": "^3.996.11",
+    "aws-xray-sdk-core": "^3.12.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.1192.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  }
+}
