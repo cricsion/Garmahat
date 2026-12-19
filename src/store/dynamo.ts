@@ -1050,7 +1050,7 @@ export class DynamoStore {
       const { result, deletable } = await this._resolveDlqMessage(claimId);
       if (!deletable) { results.push({ messageId: m.MessageId, claimId, result, deleted: false }); continue; }
       await sqs.send(new DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle }));
-      await this._replayAudit(m.MessageId, claimId, result, actorId, actorRole);
+      await this._replayAudit(m.MessageId as string, claimId, result, actorId, actorRole);
       results.push({ messageId: m.MessageId, claimId, result, deleted: true });
     }
     return { outcome: 'ok', replayed: results.filter((r) => r.deleted).length, results };
@@ -1103,7 +1103,7 @@ export class DynamoStore {
     return { outcome: 'ok', claim: { ...claim, leaseExpiresAt: newExp, extensionCount: (claim.extensionCount || 0) + 1 }, responseBody };
   }
 
-  async checkAndRollback({ claimId, loopCount = 0, attempt = 0 }: any) {
+  async checkAndRollback({ claimId, loopCount = 0, attempt = 0 }: any): Promise<any> {
     const c = await this.getClaim(claimId); // ConsistentRead
     if (!c || c.status !== 'CLAIMED') return { action: 'DONE', checkAt: null, loopCount };
     if (c.leaseExpiresAt > nowIso()) return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(c.leaseExpiresAt), loopCount: loopCount + 1 };

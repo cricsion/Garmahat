@@ -818,7 +818,7 @@ export default function App() {
                       {demoMode && <button className="secondary" disabled={b.availableQty <= 0} onClick={() => doDoubleTap(b)}>Simulate 3× Double-Tap</button>}
                       <span className="muted lease-mode">{demoMode ? 'demo 25s lease' : 'prod 45m lease'}</span>
                     </div>
-                    {doubleTapResult?.bundleId === b.bundleId && <p className="muted">{doubleTapResult.text}</p>}
+                    {doubleTapResult && doubleTapResult.bundleId === b.bundleId && <p className="muted">{doubleTapResult.text}</p>}
                   </div>
                 ))}
                 {volunteerBundles.length === 0 && <p className="muted">No bundles of this type at this hub.</p>}

@@ -52,6 +52,9 @@ jobs:
       - name: Unit tests
         run: npm run test:unit
 
+      - name: Web unit tests
+        run: npm run test:web-unit
+
       - name: Typecheck web
         run: npm run check:web
 
@@ -227,6 +230,10 @@ jobs:
         env:
           API_URL: ${{ steps.staging-outputs.outputs.api-url }}
           BEARER_TOKEN: ${{ env.BEARER_TOKEN }}
+          # This AWS account caps Lambda at 10 concurrent executions; keep the
+          # client's in-flight pool at the cap so the 20-request proof runs
+          # without exhausting retries (same setting used for the live runs).
+          MAX_INFLIGHT: '10'
         run: npm run test:race
 
       - name: Build frontend against staging API and sync to S3

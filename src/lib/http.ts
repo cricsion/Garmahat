@@ -4,7 +4,7 @@ export class HttpError extends Error {
     super(message); this.status = status; this.errorCode = errorCode; this.extra = extra;
   }
 }
-export const json = (status, body) => ({
+export const json = (status: number, body: any) => ({
   statusCode: status,
   headers: {
     'content-type': 'application/json',
@@ -16,7 +16,7 @@ export const json = (status, body) => ({
   },
   body: JSON.stringify(body),
 });
-export const errorBody = (e) => ({ errorCode: e.errorCode, message: e.message, ...e.extra });
+export const errorBody = (e: any) => ({ errorCode: e.errorCode, message: e.message, ...e.extra });
 
 export function headersOf(event: any): any {
   const out: Record<string, any> = {};
@@ -46,17 +46,17 @@ export function parseBody(event: any): any {
     throw new HttpError(400, 'INVALID_JSON', 'Request body is not valid JSON.');
   }
 }
-export function requireIdempotencyKey(event) {
+export function requireIdempotencyKey(event: any) {
   const key = headersOf(event)['idempotency-key'];
   if (!key || String(key).trim().length < 8) {
     throw new HttpError(400, 'MISSING_IDEMPOTENCY_KEY', 'Idempotency-Key header is required.');
   }
   return String(key).trim();
 }
-export function pathOf(event) {
+export function pathOf(event: any) {
   return event?.requestContext?.http?.path || event?.rawPath || event?.path || '/';
 }
-export function segmentsOf(event) {
+export function segmentsOf(event: any) {
   return pathOf(event).split('/').filter(Boolean); // ['v1', ...]
 }
 export const isIntIn = (v: any, lo: number, hi?: number) => Number.isSafeInteger(v) && v >= lo && (hi === undefined || v <= hi);

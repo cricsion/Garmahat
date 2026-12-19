@@ -20,9 +20,9 @@ function demandOf(s: any, itemType: string) {
 // makes it atomic in Node's single thread (local analogue of DynamoDB
 // TransactWriteItems + ConditionExpressions).
 export class LocalStore {
-  hubs: Map<string, any>; bundles: Map<string, any>; shelters: Map<string, any>;
-  claims: Map<string, any>; idem: Map<string, any>; alerts: any[]; auditLog: any[];
-  quotas: Map<string, any>; config: any; dlq: any[]; transfers: Map<string, any>; seedEpochId: string;
+  hubs!: Map<string, any>; bundles!: Map<string, any>; shelters!: Map<string, any>;
+  claims!: Map<string, any>; idem!: Map<string, any>; alerts!: any[]; auditLog!: any[];
+  quotas!: Map<string, any>; config!: any; dlq!: any[]; transfers!: Map<string, any>; seedEpochId!: string;
   constructor() { this.reset(); }
   reset() {
     const s = buildSeed();
@@ -389,7 +389,7 @@ export class LocalStore {
   }
 
   // v4 §3.1 watchdog step (CHECK_AND_ROLLBACK): the SFN Choice loop equivalent.
-  async checkAndRollback({ claimId, loopCount = 0, attempt = 0 }: any) {
+  async checkAndRollback({ claimId, loopCount = 0, attempt = 0 }: any): Promise<any> {
     const c = await this.getClaim(claimId); // ConsistentRead
     if (!c || c.status !== 'CLAIMED') return { action: 'DONE', checkAt: null, loopCount };
     if (c.leaseExpiresAt > nowIso()) return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(c.leaseExpiresAt), loopCount: loopCount + 1 };
@@ -661,7 +661,7 @@ export class LocalStore {
     });
     const live = await this.getInvariant();
     const keys = ['totalQty', 'availableQty', 'inTransitQty', 'remainderHeldQty', 'transferInTransitQty', 'deliveredQty'];
-    const projectionDrift = keys.reduce((acc, k) => acc + Math.abs((totals[k] || 0) - (live.totals[k] || 0)), 0);
+    const projectionDrift = keys.reduce((acc, k) => acc + Math.abs(((totals as any)[k] || 0) - ((live.totals as any)[k] || 0)), 0);
     return { seedEpochId: this.seedEpochId, projectionDrift, projectionBalanced: projectionDrift === 0, frames: frames.slice(-limit) };
   }
   async simulateTamper() {

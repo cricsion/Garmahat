@@ -2,7 +2,7 @@
   "name": "garmahat",
   "version": "1.0.0",
   "private": true,
-  "description": "Garmahat \u2014 fault-tolerant winter relief dispatch engine (PLAN.md)",
+  "description": "Garmahat — fault-tolerant winter relief dispatch engine (PLAN.md)",
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -21,7 +21,8 @@
     "dev": "concurrently -k -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
     "test:chaos": "node tests/chaos_suite.mjs",
     "test:unit": "npm run build:server && node tests/unit_test.mjs",
-    "check:web": "tsc -p tsconfig.web.json"
+    "check:web": "tsc -p tsconfig.web.json && tsc -p tsconfig.node.json",
+    "test:web-unit": "tsx tests/web_unit_test.mts"
   },
   "dependencies": {
     "@aws-lambda-powertools/logger": "^2.37.0",

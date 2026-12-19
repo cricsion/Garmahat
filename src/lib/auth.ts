@@ -9,7 +9,7 @@ export function demoAuthEnabled() {
   return process.env.ALLOW_DEMO_AUTH === 'true';
 }
 
-export function getAuth(event) {
+export function getAuth(event: any) {
   const claims =
     event?.requestContext?.authorizer?.jwt?.claims ||
     event?.requestContext?.authorizer?.claims || null;

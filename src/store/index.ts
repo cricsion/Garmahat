@@ -1,4 +1,4 @@
-let _store = null;
+let _store: any = null;
 export async function getStore() {
   if (_store) return _store;
   if (process.env.TABLE_NAME) {
