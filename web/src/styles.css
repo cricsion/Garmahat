@@ -121,4 +121,23 @@ button.danger { background:#b91c1c; }
 .tt-drift .bad { color:#f87171; }
 @media (max-width:640px) { .tt-bar { flex-wrap:wrap; } .tt-stat { flex:1 1 40%; } }
 
+/* ---- hotspot, rebalance, SLA, OCC, trace, trust strip ---- */
+.hotspot-card { background:#fff7ed; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:10px; padding:12px 14px; }
+.hotspot-head { display:flex; gap:10px; flex-wrap:wrap; align-items:baseline; justify-content:space-between; }
+.badge.sla-risk { background:#fef3c7; color:#92400e; border:1px solid #f59e0b; }
+.occ-pill { margin-top:8px; padding:7px 10px; border-radius:8px; background:#fef3c7; border:1px solid #f59e0b; color:#78350f; font-size:12px; display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.fault-result { margin-top:10px; padding:8px 12px; border-radius:8px; background:#122f42; border:1px solid #33536a; font-size:13px; color:#e2e8f0; }
+.link-btn { background:none; border:0; color:#0f766e; padding:0; font:inherit; font-family:ui-monospace,monospace; font-size:12px; text-decoration:underline; cursor:pointer; }
+.trace-strip { margin-top:12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:10px; padding:10px 12px; }
+.trace-steps { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:8px; }
+.trace-step { display:flex; align-items:center; gap:6px; }
+.trace-arrow { color:#64748b; font-weight:700; }
+.trace-node { background:#fff; border:1px solid #d9e2ea; border-radius:8px; padding:6px 8px; }
+.trust-strip { display:flex; flex-wrap:wrap; gap:6px; }
+.trust-chip { font-size:11px; font-weight:700; padding:3px 9px; border-radius:999px; font-family:ui-monospace,monospace; }
+.trust-chip.ok { background:#14532d; color:#86efac; }
+.trust-chip.bad { background:#7f1d1d; color:#fecaca; }
+.trust-chip.warn { background:#78350f; color:#fde68a; }
+.trust-chip.idle { background:#1f3a4d; color:#cbd5e1; }
+
 @keyframes flash { 0%,100% { opacity: 1; } 50% { opacity: .55; } }

@@ -1,4 +1,4 @@
-// Offline-first mutation queue (Feature_Additions §5.1).
+// Offline-first mutation queue.
 // The Idempotency-Key is generated once, persisted BEFORE the first attempt,
 // and reused on every retry so a dropped response can never double-deduct.
 export interface QueuedMutation {

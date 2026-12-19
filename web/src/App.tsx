@@ -173,7 +173,6 @@ export default function App() {
   const [configVersion, setConfigVersion] = useState(0);
   const [recommendations, setRecommendations] = useState<any[]>([]);
   const [handoffByClaim, setHandoffByClaim] = useState<Record<string, any>>({});
-  const [handoffCode, setHandoffCode] = useState('');
   const [handoffCodeByClaim, setHandoffCodeByClaim] = useState<Record<string, string>>({});
   const [handoffClaimId, setHandoffClaimId] = useState('');
   const [acceptCode, setAcceptCode] = useState('');
@@ -191,6 +190,10 @@ export default function App() {
   const [auditVerify, setAuditVerify] = useState<any>(null);
   const [timeline, setTimeline] = useState<any>(null);
   const [frameIndex, setFrameIndex] = useState(0);
+  const [conflictByBundle, setConflictByBundle] = useState<Record<string, { sentVersion: number; serverVersion?: number; serverAvailable?: number; errorCode: string }>>({});
+  const [selectedClaimTrace, setSelectedClaimTrace] = useState<string | null>(null);
+  const [faultResult, setFaultResult] = useState<string | null>(null);
+  const [transferOpen, setTransferOpen] = useState(false);
 
   const say = (kind: string, text: string) => setToast({ kind, text });
   const isOffline = offline || !online;
@@ -256,7 +259,19 @@ export default function App() {
   useEffect(() => { loadOps(); }, [loadOps]);
   useEffect(() => { loadTransfers(); }, [loadTransfers]);
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
-  useEffect(() => { setJwtDraft(localStorage.getItem(ACTIVE_TOKEN_KEY) || ''); setAuthClaims(decodeJwtClaims(localStorage.getItem(ACTIVE_TOKEN_KEY))); setActiveUser(localStorage.getItem(ACTIVE_USER_KEY)); }, [role]);
+  useEffect(() => {
+    setJwtDraft(localStorage.getItem(ACTIVE_TOKEN_KEY) || '');
+    setAuthClaims(decodeJwtClaims(localStorage.getItem(ACTIVE_TOKEN_KEY)));
+    setActiveUser(localStorage.getItem(ACTIVE_USER_KEY));
+    if (role !== 'COORDINATOR') {
+      setOpsMetrics(null);
+      setTransfers([]);
+      setAuditVerify(null);
+      setTimeline(null);
+      setSelectedClaimTrace(null);
+      setFaultResult(null);
+    }
+  }, [role]);
   useEffect(() => {
     const on = () => setOnline(true); const off = () => setOnline(false);
     const onStorage = (e: StorageEvent) => { if (e.key === QUEUE_KEY) setQueue(loadQueue()); };
@@ -269,7 +284,7 @@ export default function App() {
   // ---- Offline queue (Feature 4) -------------------------------------------
   const queueOrSend = async (method: 'POST' | 'PATCH', path: string, body: any) => {
     const key = uuid();
-    // Persist the key BEFORE the first attempt (v2 §5.1): a dropped response
+    // Persist the key BEFORE the first attempt: a dropped response
     // can then always be retried idempotently, online or offline.
     const authHeader = authHeaders(role).authorization;
     setQueue((q) => enqueue(q, { idempotencyKey: key, role, authHeader, method, path, body }));
@@ -327,9 +342,18 @@ export default function App() {
       hubId: b.hubId, bundleId: b.bundleId, shelterId: target, itemType: b.itemType, requestedQty: qty, expectedVersion: b.version, demoMode,
     });
     if (r) {
-      if (r.status === 200) say('ok', `Claim ${r.data.claimId} created — lease until ${r.data.leaseExpiresAt}`);
-      else if (r.status === 409) say('err', `409 ${r.data.errorCode}: ${r.data.message}${r.data.currentAvailableQty !== undefined ? ` (available=${r.data.currentAvailableQty}, version=${r.data.currentVersion})` : ` (remaining demand=${r.data.currentRemainingDemand})`}`);
-      else say('err', `${r.status} ${r.data.errorCode || ''}: ${r.data.message || 'error'}`);
+      if (r.status === 200) {
+        setConflictByBundle((m) => { const n = { ...m }; delete n[b.bundleId]; return n; });
+        say('ok', `Claim ${r.data.claimId} created — lease until ${r.data.leaseExpiresAt}`);
+      } else if (r.status === 409) {
+        if (r.data.errorCode === 'STOCK_CONFLICT') {
+          setConflictByBundle((m) => ({
+            ...m,
+            [b.bundleId]: { sentVersion: b.version, serverVersion: r.data.currentVersion, serverAvailable: r.data.currentAvailableQty, errorCode: r.data.errorCode },
+          }));
+        }
+        say('err', `409 ${r.data.errorCode}: ${r.data.message}${r.data.currentAvailableQty !== undefined ? ` (available=${r.data.currentAvailableQty}, version=${r.data.currentVersion})` : ` (remaining demand=${r.data.currentRemainingDemand})`}`);
+      } else say('err', `${r.status} ${r.data.errorCode || ''}: ${r.data.message || 'error'}`);
     }
     await refreshAll();
   }
@@ -419,9 +443,9 @@ export default function App() {
     await refreshAll();
   }
   async function doHandoffAccept(c: any, codeOverride?: string) {
-    const r = await apiDetailed(role, 'POST', `claims/${c.claimId}/handoff/accept`, { handoffCode: codeOverride ?? handoffCode }, uuid());
+    const r = await apiDetailed(role, 'POST', `claims/${c.claimId}/handoff/accept`, { handoffCode: codeOverride ?? '' }, uuid());
     say(r.status === 200 ? 'ok' : 'err', r.status === 200 ? `Custody transferred to ${r.data.volunteerId}` : `${r.status} ${r.data.errorCode || ''}: ${r.data.message}`);
-    if (r.status === 200) { setHandoffCode(''); setAcceptCode(''); setHandoffClaimId(''); }
+    if (r.status === 200) { setAcceptCode(''); setHandoffClaimId(''); }
     await refreshAll();
   }
   async function toggleSurge() {
@@ -468,6 +492,7 @@ export default function App() {
   }
   function signOut() {
     for (const r of ['volunteer', 'coordinator']) localStorage.removeItem(`garmahat:${r}-token`);
+    localStorage.removeItem(QUEUE_KEY); setQueue([]); // don't replay another user's queued writes
     applyToken('', null); say('info', 'Signed out.'); refreshAll();
   }
   function saveJwt() {
@@ -508,7 +533,31 @@ export default function App() {
     await refreshAll();
   }
   async function closeShelter(s: any) {
-    const reason = window.prompt('Reason for emergency shelter closure (all open claims will be bulk-rerouted):', 'Facility emergency — reroute all demand');
+    const URG: Record<string, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
+    const affected = claims.filter((c) => c.shelterId === s.shelterId && ['CLAIMED', 'PICKED_UP'].includes(c.status));
+    const simRemaining: Record<string, Record<string, number>> = {};
+    for (const sh of shelters) {
+      if (sh.status === 'CLOSED' || sh.shelterId === s.shelterId) continue;
+      if (surgeMode && !['HIGH', 'CRITICAL'].includes(sh.urgency)) continue;
+      simRemaining[sh.shelterId] = {
+        BLANKET: demandOf(sh, 'BLANKET').remainingDemand,
+        JACKET: demandOf(sh, 'JACKET').remainingDemand,
+        THERMAL_KIT: demandOf(sh, 'THERMAL_KIT').remainingDemand,
+      };
+    }
+    const previewLines = affected.map((c) => {
+      const it = c.itemType || 'BLANKET';
+      const cand = shelters
+        .filter((sh) => simRemaining[sh.shelterId] && (simRemaining[sh.shelterId][it] ?? 0) >= c.qty)
+        .sort((a, b) => (URG[b.urgency] || 0) - (URG[a.urgency] || 0) || (simRemaining[b.shelterId][it] - simRemaining[a.shelterId][it]));
+      const tgt = cand[0];
+      if (tgt) { simRemaining[tgt.shelterId][it] -= c.qty; return `• ${c.claimId} → ${tgt.shelterId}`; }
+      return `• ${c.claimId} → NEEDS MANUAL ACTION (no capacity)`;
+    });
+    const previewMsg = affected.length === 0
+      ? 'Dry-run preview (estimate from current snapshot): 0 active inbound claims affected.'
+      : `Dry-run preview (estimate from current snapshot, ${affected.length} active claim(s)):\n${previewLines.join('\n')}`;
+    const reason = window.prompt(`${previewMsg}\n\nReason for emergency shelter closure:`, 'Facility emergency — reroute all demand');
     if (reason === null) return;
     try {
       const r = await api('COORDINATOR', 'POST', `shelters/${s.shelterId}/close`, { reason: reason.trim() || 'Emergency closure', expectedVersion: s.version, autoReroute: true });
@@ -546,6 +595,51 @@ export default function App() {
       setTimeline(r);
       setFrameIndex(Math.max(0, (r.frames?.length || 0) - 1));
     } catch (e: any) { say('err', `${e.status || ''} ${e.data?.errorCode || ''}: ${e.message}`); }
+  }
+
+  // ---- Demo Lab Fault Matrix (#9) -----------------------------------------
+  async function testSurgeBlock() {
+    if (!surgeMode) {
+      setFaultResult('Cold-Wave Surge is OFF — enable Surge first to test the 409 lock without creating a claim.');
+      return;
+    }
+    setFaultResult('Testing surge lock…');
+    try {
+      const lowShelter = shelters.find((s) => s.status !== 'CLOSED' && ['LOW', 'MEDIUM'].includes(s.urgency));
+      const b = allBundles.find((x) => x.availableQty > 0);
+      if (!lowShelter || !b) { setFaultResult('Need an open LOW/MEDIUM shelter and a bundle with stock.'); return; }
+      const r = await apiDetailed(role, 'POST', 'claims', {
+        hubId: b.hubId, bundleId: b.bundleId, shelterId: lowShelter.shelterId, itemType: b.itemType,
+        requestedQty: 1, expectedVersion: b.version, demoMode,
+      }, uuid());
+      if (r.status === 409 && r.data.errorCode === 'SURGE_MODE_CRITICAL_ONLY') {
+        setFaultResult(`PASS: ${lowShelter.shelterId} (${lowShelter.urgency}) blocked → 409 SURGE_MODE_CRITICAL_ONLY`);
+      } else {
+        setFaultResult(`Result: HTTP ${r.status} ${r.data.errorCode || ''} — ${r.data.message || ''}`);
+      }
+    } catch (e: any) { setFaultResult(`Surge test error: ${e.message}`); }
+    await refreshAll();
+  }
+  async function testTamperCatch() {
+    if (role !== 'COORDINATOR') {
+      setFaultResult('Switch to Coordinator view to run Test Tamper → Catch.');
+      return;
+    }
+    setFaultResult('Simulating tamper & running SHA-256 verifier…');
+    try {
+      const t = await apiDetailed(role, 'POST', 'ops/audit/simulate-tamper', {});
+      if (t.status >= 400) { setFaultResult(`Tamper failed: HTTP ${t.status} ${t.data.errorCode || ''}`); return; }
+      const v = await api(role, 'GET', 'audit/verify');
+      setAuditVerify(v);
+      setAuditOpen(true);
+      const seqs = (v.tamperedEvents || []).map((x: any) => x.seq).join(', ');
+      setFaultResult(!v.verified ? `PASS: TAMPER DETECTED (seq ${seqs || '?'}) · Stock/Custody untouched` : 'Unexpected: verifier returned clean after tamper.');
+    } catch (e: any) { setFaultResult(`Tamper test error: ${e.message}`); }
+  }
+  function prefillTransfer(plan: { sourceHubId: string; sourceBundleId: string; targetHubId: string; targetBundleId: string; itemType: ItemType; qty: number }) {
+    setTransferDraft(plan);
+    setTransferOpen(true);
+    say('info', `Prefilled transfer: ${plan.qty} ${plan.itemType} (${plan.sourceHubId} → ${plan.targetHubId}). Review & click Dispatch Transfer.`);
   }
 
   // ---- Coordinator actions -------------------------------------------------
@@ -645,6 +739,61 @@ export default function App() {
   const timelineIndex = timelineFrames.length ? Math.min(frameIndex, timelineFrames.length - 1) : 0;
   const timelineFrame = timelineFrames[timelineIndex];
 
+  // #7: Shelter starvation / SLA breach risk (uses existing lastDeliveredAt + exposureZone)
+  const slaThresholdMin = demoMode ? 2 : 120;
+  const slaRisk = (s: any) => {
+    if (s.status === 'CLOSED') return null;
+    const totalRem = ITEM_TYPES.reduce((acc, t) => acc + Math.max(0, demandOf(s, t).remainingDemand), 0);
+    if (totalRem <= 0 || !(s.urgency === 'CRITICAL' || s.exposureZone === 'OPEN_AIR')) return null;
+    if (!s.lastDeliveredAt) return null; // avoid false positives before first delivery on fresh seed
+    const mins = Math.max(0, Math.round((now - Date.parse(s.lastDeliveredAt)) / 60000));
+    if (mins >= slaThresholdMin) return { mins, totalRem };
+    return null;
+  };
+
+  // #2: Deterministic rebalancing plan (surplus hub -> depleted hub of same itemType)
+  const rebalancePlan = (() => {
+    for (const it of ITEM_TYPES) {
+      const ofType = allBundles.filter((b) => (b.itemType || 'BLANKET') === it);
+      if (ofType.length < 2) continue;
+      const byHub = new Map<string, number>();
+      for (const b of ofType) byHub.set(b.hubId, (byHub.get(b.hubId) || 0) + (b.availableQty || 0));
+      if (byHub.size < 2) continue;
+      const ranked = [...byHub.entries()].sort((a, b) => b[1] - a[1]);
+      const [maxHub, maxQty] = ranked[0];
+      const [minHub, minQty] = ranked[ranked.length - 1];
+      if (maxHub !== minHub && maxQty - minQty >= 20) {
+        const src = ofType.filter((b) => b.hubId === maxHub).sort((a, b) => b.availableQty - a.availableQty)[0];
+        const tgt = ofType.find((b) => b.hubId === minHub);
+        const qty = Math.min(Math.floor((maxQty - minQty) / 2), src.availableQty, 25);
+        if (src && tgt && qty >= 5) {
+          return { sourceHubId: maxHub, sourceBundleId: src.bundleId, targetHubId: minHub, targetBundleId: tgt.bundleId, itemType: it, qty, srcAvail: maxQty, tgtAvail: minQty };
+        }
+      }
+    }
+    return null;
+  })();
+
+  // #1: Hotspot & contention cluster (demand concentration + recent 409 spikes)
+  const openShelters = shelters.filter((s) => s.status !== 'CLOSED');
+  const highCritOpen = openShelters.filter((s) => ['HIGH', 'CRITICAL'].includes(s.urgency) && ITEM_TYPES.some((t) => demandOf(s, t).remainingDemand > 0));
+  const totalNetworkDeficit = openShelters.reduce((acc, s) => acc + ITEM_TYPES.reduce((a, t) => a + Math.max(0, demandOf(s, t).remainingDemand), 0), 0);
+  const recentConflicts = audit.filter((e) => e.eventType === 'CONFLICT_409' && ['STOCK_CONFLICT', 'CONCURRENT_CONTENTION'].includes(String(e.metadata?.errorCode || '')));
+  const conflictCounts = new Map<string, number>();
+  for (const e of recentConflicts) {
+    const id = String(e.entityId || e.metadata?.bundleId || 'unknown');
+    conflictCounts.set(id, (conflictCounts.get(id) || 0) + 1);
+  }
+  const topConflict = [...conflictCounts.entries()].sort((a, b) => b[1] - a[1])[0] || null;
+  const hotspotActive = highCritOpen.length >= 2 || (topConflict !== null && topConflict[1] >= 3);
+
+  // #3: Claim lifecycle trace from audit events
+  const traceEvents = selectedClaimTrace
+    ? [...audit]
+        .filter((e) => e.claimId === selectedClaimTrace || e.entityId === selectedClaimTrace)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || ((a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER)))
+    : [];
+
   const renderResolveControls = (c: any, coordinator: boolean) => (
     <div className="row">
       <select value={rerouteTarget[c.claimId] || ''} onChange={(e) => setRerouteTarget((m) => ({ ...m, [c.claimId]: e.target.value }))}>
@@ -685,7 +834,6 @@ export default function App() {
               <option value="vol-demo-2">vol-demo-2</option>
             </select>
           </label>}
-          <button className="secondary" onClick={saveJwt}>Use token</button>
           <button className={role === 'VOLUNTEER' ? '' : 'secondary'} onClick={() => setRole('VOLUNTEER')}>Volunteer</button>
           <button className={role === 'COORDINATOR' ? '' : 'secondary'} onClick={() => setRole('COORDINATOR')}>Coordinator</button>
           <button className="secondary" onClick={() => setLabOpen((v) => !v)}>Demo Lab</button>
@@ -718,10 +866,13 @@ export default function App() {
           <div className="row" style={{ marginTop: 0 }}>
             <strong>Demo Lab</strong>
             <button onClick={runStampede}>Run 20-Volunteer Stampede</button>
+            <button className="secondary" onClick={testSurgeBlock}>Test Surge Block</button>
+            {role === 'COORDINATOR' && <button className="secondary" onClick={testTamperCatch}>Test Tamper → Catch</button>}
             <button className="secondary" onClick={() => setLabOpen(false)}>Close</button>
             {stampedeSummary && <span className="muted">{stampedeSummary}</span>}
           </div>
-          {opsMetrics && (
+          {faultResult && <div className="fault-result">{faultResult}</div>}
+          {role === 'COORDINATOR' && opsMetrics && (
             <div className="ops-panel">
               <strong>Ops &amp; Telemetry</strong>{' '}
               <span className="muted">
@@ -818,6 +969,12 @@ export default function App() {
                       {demoMode && <button className="secondary" disabled={b.availableQty <= 0} onClick={() => doDoubleTap(b)}>Simulate 3× Double-Tap</button>}
                       <span className="muted lease-mode">{demoMode ? 'demo 25s lease' : 'prod 45m lease'}</span>
                     </div>
+                    {conflictByBundle[b.bundleId] && (
+                      <div className="occ-pill" role="alert">
+                        OCC Conflict: sent <strong>v{conflictByBundle[b.bundleId].sentVersion}</strong> → live <strong>v{b.version}</strong> ({b.availableQty} left)
+                        <button className="secondary" style={{ marginLeft: 8, padding: '3px 8px', fontSize: 12 }} onClick={() => { setConflictByBundle((m) => { const n = { ...m }; delete n[b.bundleId]; return n; }); refreshAll(); }}>Sync &amp; Re-check</button>
+                      </div>
+                    )}
                     {doubleTapResult && doubleTapResult.bundleId === b.bundleId && <p className="muted">{doubleTapResult.text}</p>}
                   </div>
                 ))}
@@ -960,6 +1117,33 @@ export default function App() {
               <div className="alert-banner" role="alert">⚠ {alerts.length} lease(s) expired — stock rolled back automatically</div>
             )}
 
+            {(hotspotActive || rebalancePlan) && (
+              <div className="hotspot-card" role="region" aria-label="Hotspot and Rebalancing">
+                <div className="hotspot-head">
+                  <strong>{hotspotActive ? 'Hotspot Cluster Detected' : 'Network Rebalance Opportunity'}</strong>
+                  <span className="muted">
+                    {highCritOpen.length} HIGH/CRITICAL shelter(s) · {totalNetworkDeficit} total deficit
+                    {topConflict ? ` · hot key ${topConflict[0]} (${topConflict[1]}× 409s)` : ''}
+                  </span>
+                </div>
+                {rebalancePlan && (
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    Rebalance suggestion: <strong>{rebalancePlan.sourceHubId}</strong> ({rebalancePlan.srcAvail} avail) → <strong>{rebalancePlan.targetHubId}</strong> ({rebalancePlan.tgtAvail} avail) · move {rebalancePlan.qty} {rebalancePlan.itemType}
+                  </div>
+                )}
+                <div className="row">
+                  {!surgeMode && highCritOpen.length >= 2 && (
+                    <button className="danger" onClick={toggleSurge}>Enable Cold-Wave Surge</button>
+                  )}
+                  {rebalancePlan && (
+                    <button className="secondary" onClick={() => prefillTransfer(rebalancePlan)}>
+                      Prefill Transfer ({rebalancePlan.qty} {rebalancePlan.itemType})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <section>
               <h2>Hubs & pickup PINs</h2>
               <div className="grid">
@@ -1042,7 +1226,7 @@ export default function App() {
                   })}
                 </tbody>
               </table>
-              <details className="transfer-card">
+              <details className="transfer-card" open={transferOpen} onToggle={(e) => setTransferOpen((e.currentTarget as HTMLDetailsElement).open)}>
                 <summary><strong>Inter-Hub Transfers</strong> <span className="muted">· {transfers.length} in transit</span></summary>
                 <div className="row">
                   <label>From Hub:&nbsp;
@@ -1114,6 +1298,10 @@ export default function App() {
                 return (
                   <div className="card" key={s.shelterId} style={{ marginBottom: 10 }}>
                     <strong>{s.name}</strong> {pill(s.urgency)} {pill(s.status || 'OPEN')} <span className="muted">version {s.version}</span>
+                    {(() => {
+                      const sla = slaRisk(s);
+                      return sla ? <span className="badge sla-risk" style={{ marginLeft: 6 }}>SLA Breach Risk ({sla.mins}m idle)</span> : null;
+                    })()}
                     {s.status === 'CLOSED' && (
                       <div className="muted">
                         Closed: {s.closedReason || 'no reason recorded'}
@@ -1170,12 +1358,36 @@ export default function App() {
                 <tbody>
                   {claims.map((c) => (
                     <tr key={c.claimId}>
-                      <td>{c.claimId}</td><td>{pill(c.status)}</td><td>{c.volunteerId}</td><td>{c.itemType}</td><td>{c.qty}{c.remainderQty ? ` (rem ${c.remainderQty})` : ''}</td>
+                      <td><button className="link-btn" onClick={() => setSelectedClaimTrace(selectedClaimTrace === c.claimId ? null : c.claimId)}>{c.claimId}</button></td><td>{pill(c.status)}</td><td>{c.volunteerId}</td><td>{c.itemType}</td><td>{c.qty}{c.remainderQty ? ` (rem ${c.remainderQty})` : ''}</td>
                       <td>{c.hubId} → {c.shelterId}</td><td>{c.status === 'CLAIMED' ? c.leaseExpiresAt : '—'}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+              {selectedClaimTrace && (
+                <div className="trace-strip" role="region" aria-label="Claim lifecycle trace">
+                  <div className="row" style={{ marginTop: 0, justifyContent: 'space-between' }}>
+                    <strong>Lifecycle Trace: <code>{selectedClaimTrace}</code></strong>
+                    <button className="secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => setSelectedClaimTrace(null)}>Close</button>
+                  </div>
+                  {traceEvents.length === 0 ? (
+                    <p className="muted" style={{ margin: '6px 0 0' }}>No events for this claim in the latest 25 audit records.</p>
+                  ) : (
+                    <div className="trace-steps">
+                      {traceEvents.map((ev, i) => (
+                        <div className="trace-step" key={ev.eventId}>
+                          {i > 0 && <span className="trace-arrow">→</span>}
+                          <div className="trace-node">
+                            <div>{chip(ev.eventType)}</div>
+                            <div className="muted" style={{ fontSize: 11 }}>{ev.seq ? `seq ${ev.seq}` : 'exempt'} · {ev.createdAt ? new Date(ev.createdAt).toLocaleTimeString() : ''}</div>
+                            {ev.eventHash && <div className="muted" style={{ fontSize: 10, fontFamily: 'ui-monospace,monospace' }}>✓ {String(ev.eventHash).slice(0, 8)}…</div>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
 
             <section>
@@ -1194,7 +1406,15 @@ export default function App() {
         {auditOpen && (
           <>
             <div className="audit-ops">
-              <div className="row" style={{ marginTop: 0 }}>
+              <div className="trust-strip" role="region" aria-label="Triple invariant trust status">
+                <span className={`trust-chip ${(invariant?.stockDrift ?? invariant?.totalDrift ?? 0) === 0 ? 'ok' : 'bad'}`}>Stock Drift: {invariant?.stockDrift ?? invariant?.totalDrift ?? '—'}</span>
+                <span className={`trust-chip ${(invariant?.custodyDrift ?? 0) === 0 ? 'ok' : 'bad'}`}>Custody Drift: {invariant?.custodyDrift ?? '—'}</span>
+                <span className={`trust-chip ${timeline ? (timeline.projectionBalanced ? 'ok' : 'bad') : 'idle'}`}>Projection Drift: {timeline ? timeline.projectionDrift : '—'}</span>
+                <span className={`trust-chip ${auditVerify ? (auditVerify.verified ? 'ok' : 'bad') : 'idle'}`}>Hash Chain: {auditVerify ? (auditVerify.verified ? 'VERIFIED' : 'TAMPERED') : 'UNCHECKED'}</span>
+                <span className={`trust-chip ${opsMetrics ? ((opsMetrics.dlqDepth || 0) === 0 ? 'ok' : 'warn') : 'idle'}`}>DLQ: {opsMetrics ? opsMetrics.dlqDepth : '—'}</span>
+                <span className={`trust-chip ${alerts.length === 0 ? 'ok' : 'warn'}`}>Watchdog: {alerts.length === 0 ? 'OK' : `${alerts.length} expired`}</span>
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
                 <button className="secondary" onClick={verifyChain}>Verify Chain (SHA-256)</button>
                 {role === 'COORDINATOR' && <button className="secondary" onClick={simulateTamper}>Simulate Tamper</button>}
                 {auditVerify && (auditVerify.verified
