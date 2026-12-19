@@ -3,11 +3,11 @@ import { Logger } from '@aws-lambda-powertools/logger';
 import { headersOf, pathOf } from './http.js';
 import { getAuth } from './auth.js';
 
-// AWS Lambda Powertools logger (PLAN §H.1): structured JSON with a stable
+// AWS Lambda Powertools logger: structured JSON with a stable
 // service/stage envelope; per-request fields are passed as log keys below.
 const logger = new Logger({ serviceName: 'garmahat' });
 
-// Structured JSON request logging (PLAN §H.1): every API response emits one
+// Structured JSON request logging: every API response emits one
 // JSON line with correlationId, claimId, hubId, idempotencyKey, userId,
 // latencyMs, outcome, statusCode. 409s additionally emit an EMF line so
 // CloudWatch derives the Garmahat/ClaimConflictRate metric (alarm in SAM).
@@ -32,7 +32,7 @@ export function logOutcome(event: any, res: any, startMs: number) {
   };
   logger.info('request_outcome', line as Record<string, unknown>);
   {
-    // v3 §3.7: one EMF line per request, namespace Garmahat/Dispatch.
+    // one EMF line per request, namespace Garmahat/Dispatch.
     const metrics: { Name: string; Unit: string }[] = [];
     const values: Record<string, number> = {};
     if (line.claimId) { metrics.push({ Name: 'ClaimLatencyMs', Unit: 'Milliseconds' }); values.ClaimLatencyMs = latencyMs; }

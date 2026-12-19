@@ -93,8 +93,8 @@ async function main() {
       }
       const event: any = await toEvent(req, body);
       const seg = url.pathname.split('/').filter(Boolean);
-      // Demo reseed, gated behind ALLOW_DEMO_RESET=true. The SAM HttpApi
-      // defines no /seed route, so this is unreachable in AWS deployments.
+      // Demo reseed, gated behind ALLOW_DEMO_RESET=true and COORDINATOR role
+      // (matching the parameter-gated POST /v1/seed route in template.yaml).
       if (req.method === 'POST' && (url.pathname === '/v1/seed' || url.pathname === '/v1/demo/reset')) {
         if (process.env.ALLOW_DEMO_RESET !== 'true') { send(json(403, { errorCode: 'DEMO_RESET_DISABLED', message: 'Set ALLOW_DEMO_RESET=true to enable demo reseeding.' })); return; }
         const seedAuth = getAuth(event);
@@ -118,6 +118,6 @@ async function main() {
       if (!res.headersSent) send(json(500, { errorCode: 'INTERNAL', message: 'Internal error.' }));
     }
   });
-  server.listen(PORT, () => console.log(`Garmahat local server on http://localhost:${PORT} (store=${process.env.TABLE_NAME ? 'dynamodb' : 'in-memory'})`));
+  server.listen(PORT, () => console.log(`Garmahat local server on http://localhost:${PORT} (store=${process.env.TABLE_NAME ? 'dynamodb': 'in-memory'})`));
 }
 main();

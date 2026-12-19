@@ -1,6 +1,6 @@
 import { headersOf } from './http.js';
 
-// Token-bucket rate limiting (PLAN §C): 20 RPS per user (burst 40) and a
+// Token-bucket rate limiting: 20 RPS per user (burst 40) and a
 // 500 RPS global ceiling (burst 1000) inside the handlers. In AWS this is
 // best-effort per warm Lambda container plus API Gateway stage throttling;
 // locally it is exact.

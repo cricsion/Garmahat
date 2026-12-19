@@ -1,9 +1,9 @@
 import { unmarshall } from '@aws-sdk/util-dynamodb';
 import { ceilToSecondIso } from '../lib/auditChain.js';
 
-// DynamoDB Streams → Step Functions (transactional outbox, PLAN §B.2/§E.3):
-//   INSERT Claim              -> StartExecution (name = claimId, idempotent)
-//   MODIFY CLAIMED->PICKED_UP|CANCELLED -> StopExecution (lease timer cancelled)
+// DynamoDB Streams → Step Functions (transactional outbox, ):
+// INSERT Claim -> StartExecution (name = claimId, idempotent)
+// MODIFY CLAIMED->PICKED_UP|CANCELLED -> StopExecution (lease timer cancelled)
 // The stored sfnExecutionArn (written back after start) is used for stop;
 // otherwise the execution ARN is derived from the state machine ARN.
 // Pure classification is exported for local verification.

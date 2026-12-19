@@ -14,7 +14,7 @@ const notModified = () => ({
   body: '',
 });
 
-// Read paths + coordinator writes routed here (v2 §3.2-3.5).
+// Read paths + coordinator writes routed here.
 export async function queryHandler(event: any, ctx: any = {}) {
   const store = ctx.store;
   const seg = segmentsOf(event);
@@ -110,6 +110,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
       return json(200, { items: await store.listTransfers({ status: q.status || undefined }) });
     }
     if (method === 'GET' && seg[1] === 'system' && seg[2] === 'timeline') {
+      if (auth.role !== 'COORDINATOR') throw new HttpError(403, 'FORBIDDEN', 'COORDINATOR role required.');
       const limit = Math.min(Math.max(parseInt(q.limit || '250', 10) || 250, 1), 500);
       return json(200, await store.getTimeline({ limit }));
     }
@@ -119,6 +120,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
       return json(200, await store.listAudit({ limit, token: q.nextToken || undefined }));
     }
     if (method === 'GET' && seg[1] === 'system' && seg[2] === 'invariant') {
+      if (auth.role !== 'COORDINATOR') throw new HttpError(403, 'FORBIDDEN', 'COORDINATOR role required.');
       return json(200, await store.getInvariant());
     }
     if (method === 'GET' && seg[1] === 'dispatch' && seg[2] === 'recommendations') {
@@ -187,6 +189,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
       data.quota = await store.getQuota(auth.userId);
       const isCoord = auth.role === 'COORDINATOR';
       if (!isCoord) {
+        data.invariant = null;
         data.volunteers = [];
         data.alerts = [];
         data.audit = [];
@@ -196,7 +199,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
         .filter((c: any) => isCoord || c.volunteerId === auth.userId)
         .map((c: any) => (c.volunteerId === auth.userId ? c : { ...c, handoffCode: null, handoffExpiresAt: null }));
       const checkedAt = new Date().toISOString();
-      const forHash = JSON.stringify({ ...data, invariant: { ...data.invariant, checkedAt: undefined } });
+      const forHash = JSON.stringify({ ...data, invariant: data.invariant ? { ...data.invariant, checkedAt: undefined } : null });
       const etag = `W/"${createHash('sha256').update(forHash).digest('hex').slice(0, 16)}"`;
       const inm = headersOf(event)['if-none-match'];
       if (inm && inm.split(',').map((s: string) => s.trim()).includes(etag)) return notModified();

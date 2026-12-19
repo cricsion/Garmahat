@@ -15,7 +15,7 @@ function demandOf(s: any, itemType: string) {
   return s.demands[itemType] || { needed: 0, inTransit: 0, delivered: 0, remainingDemand: 0 };
 }
 
-// In-memory store implementing the v2 single-table shapes (PLAN v2 §2).
+// In-memory store implementing the v2 single-table shapes.
 // Every mutating method runs synchronously between check and write, which
 // makes it atomic in Node's single thread (local analogue of DynamoDB
 // TransactWriteItems + ConditionExpressions).
@@ -38,7 +38,7 @@ export class LocalStore {
     this.seedEpochId = newUlid();
     this.config = { surgeMode: false, minUrgencyDuringSurge: 'HIGH', surgeReason: null, currentSeedEpochId: this.seedEpochId, version: 0, updatedAt: nowIso(), updatedBy: null };
     this.dlq = [];
-    // v4 §3.5: one SEED_BASELINE per seeded bundle so CQRS replay starts clean.
+    // one SEED_BASELINE per seeded bundle so CQRS replay starts clean.
     for (const b of s.bundles) {
       this.audit(`SYSTEM#SEED-${b.bundleId}`, 'SEED_BASELINE', 'system', { seedEpochId: this.seedEpochId, baselineQty: b.totalQty }, { entityId: b.bundleId, itemType: b.itemType, deltaQty: b.totalQty });
     }
@@ -139,7 +139,7 @@ export class LocalStore {
     this.audit(`SYSTEM#${idemKey}`, 'IDEMPOTENT_REPLAY', actorId, { route, idemKey }, { actorRole, entityId: idemKey, latencyMs, chainExempt: true });
   }
 
-  // PLAN v2 §3.1 — atomic bundle decrement + shelter demand guard + claim + idem + audit.
+  // — atomic bundle decrement + shelter demand guard + claim + idem + audit.
   async createClaimTx({ idemKey, hash, claim, requestedQty, expectedVersion, responseBody, isPriority }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -187,15 +187,19 @@ export class LocalStore {
     if (c.status === 'DELIVERED') return { outcome: 'terminal' };
     if (c.status === 'PARTIALLY_DELIVERED') return { outcome: 'terminal' };
     if (c.status !== 'CLAIMED') return { outcome: 'alreadyPickedUp' };
+    if ((c.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
     const hub = this.hubs.get(c.hubId);
-    if (!hub || String(pin) !== String(hub.pickupPin)) return { outcome: 'pinMismatch' };
+    if (!hub || String(pin) !== String(hub.pickupPin)) {
+      c.pickupAttempts = (c.pickupAttempts || 0) + 1;
+      return { outcome: c.pickupAttempts >= 10 ? 'pinLocked' : 'pinMismatch' };
+    }
     c.status = 'PICKED_UP'; c.pickedUpAt = responseBody.pickedUpAt; c.updatedAt = nowIso();
     this.#putIdem(idemKey, hash, 200, responseBody);
     this.audit(`CLAIM#${claimId}`, 'PICKED_UP', actorId, {}, { actorRole, itemType: c.itemType || 'BLANKET' });
     return { outcome: 'ok', claim: { ...c }, responseBody };
   }
 
-  // PLAN v2 §3.4 — full or PARTIALLY_DELIVERED with atomic remainder handling.
+  // — full or PARTIALLY_DELIVERED with atomic remainder handling.
   async dropoffTx({ claimId, idemKey, hash, deliveredQty, notes, actorId, actorRole, responseBody }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -297,7 +301,7 @@ export class LocalStore {
     if (c.leaseExpiresAt && c.leaseExpiresAt > nowIso()) return { outcome: 'leaseStillActive', claim: { ...c } };
     const itemType = c.itemType || 'BLANKET';
     const b = this.bundles.get(bkey(c.hubId, c.bundleId));
-    const s = this.shelters.get(c.shelterId); // current shelter (post-reroute) — v2 §4
+    const s = this.shelters.get(c.shelterId); // current shelter (post-reroute) —
     c.status = 'EXPIRED'; c.updatedAt = nowIso();
     const qu = this.#quota(c.volunteerId);
     qu.activeClaimCount -= 1; qu.activeQtyHeld -= c.qty; qu.expiredCount += 1; qu.updatedAt = nowIso();
@@ -368,7 +372,7 @@ export class LocalStore {
   }
 
 
-  // v4 §3.1 — one-time fog-delay lease extension.
+  // — one-time fog-delay lease extension.
   async extendTx({ claimId, idemKey, hash, actorId, actorRole, responseBody }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -388,7 +392,7 @@ export class LocalStore {
     return { outcome: 'ok', claim: { ...c }, responseBody };
   }
 
-  // v4 §3.1 watchdog step (CHECK_AND_ROLLBACK): the SFN Choice loop equivalent.
+  // watchdog step (CHECK_AND_ROLLBACK): the SFN Choice loop equivalent.
   async checkAndRollback({ claimId, loopCount = 0, attempt = 0 }: any): Promise<any> {
     const c = await this.getClaim(claimId); // ConsistentRead
     if (!c || c.status !== 'CLAIMED') return { action: 'DONE', checkAt: null, loopCount };
@@ -407,7 +411,7 @@ export class LocalStore {
     return { action: 'DONE', checkAt: null, loopCount };
   }
 
-  // v3 §3.3 — graceful cancellation: releases stock, shelter demand and quota.
+  // — graceful cancellation: releases stock, shelter demand and quota.
   async cancelTx({ claimId, idemKey, hash, reason, actorId, actorRole, responseBody }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -427,7 +431,7 @@ export class LocalStore {
     return { outcome: 'ok', claim: { ...c }, responseBody };
   }
 
-  // v3 §3.4.A/B — peer-to-peer mid-route custody transfer.
+  // — peer-to-peer mid-route custody transfer.
   async handoffInitiate({ claimId, actorId, actorRole }: any) {
     const c = this.claims.get(claimId);
     if (!c) return { outcome: 'notFound' };
@@ -468,7 +472,7 @@ export class LocalStore {
     return { outcome: 'ok', claim: { ...c }, responseBody };
   }
 
-  // v3 §3.7 local DLQ analogue.
+  // local DLQ analogue.
   async dlqPeek() {
     return { depth: this.dlq.length, messages: this.dlq.map((m) => ({ messageId: m.messageId, body: m.body, at: m.at })) };
   }
@@ -501,7 +505,7 @@ export class LocalStore {
   }
 
 
-  // v4 §3.2 — two-phase inter-hub transfer (double-entry).
+  // — two-phase inter-hub transfer (double-entry).
   async dispatchTransferTx({ idemKey, hash, transfer, actorId, actorRole, responseBody }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -556,7 +560,7 @@ export class LocalStore {
     return [...this.transfers.values()].filter((x) => !status || x.status === status).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((x) => ({ ...x }));
   }
 
-  // v4 §3.3 — evacuation/closure saga.
+  // — evacuation/closure saga.
   async closeShelterTx({ shelterId, idemKey, hash, reason, expectedVersion, autoReroute, actorId, actorRole }: any) {
     const prior = this.#idemLookup(idemKey, hash);
     if (prior) return prior;
@@ -618,7 +622,7 @@ export class LocalStore {
     return { outcome: 'ok', shelter: { ...s, demands: JSON.parse(JSON.stringify(s.demands)) } };
   }
 
-  // v4 §3.4/§3.5 — verification, time travel, tamper demo.
+  // — verification, time travel, tamper demo.
   async verifyAudit({ entityKey }: any = {}) {
     const chained = this.auditLog.filter((e) => !e.chainExempt);
     const pks: string[] = entityKey ? [entityKey] : [...new Set(chained.slice(-100).reverse().map((e) => e.entityKey))].slice(0, 20);

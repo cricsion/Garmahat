@@ -4,7 +4,7 @@ import { buildSeed } from '../lib/seedData.js';
 import { nowIso, newEventId, newUlid, encodeToken, decodeToken } from '../lib/domain.js';
 import { computeAuditEventHash, ceilToSecondIso } from '../lib/auditChain.js';
 
-// DynamoDB single-table implementation (PLAN §D + v2 §2). Loaded only when
+// DynamoDB single-table implementation (+ ). Loaded only when
 // TABLE_NAME is set (AWS Lambda / SAM or DynamoDB Local).
 let _doc: any = null;
 async function doc() {
@@ -13,7 +13,7 @@ async function doc() {
   const { DynamoDB } = await import('@aws-sdk/client-dynamodb');
   _doc = DynamoDBDocumentClient.from(new DynamoDB({
     region: process.env.AWS_REGION || 'ap-southeast-2',
-    maxAttempts: 3, // SDK default exponential backoff + jitter (PLAN §F.1)
+    maxAttempts: 3, // SDK default exponential backoff + jitter
     requestHandler: new NodeHttpHandler({ connectionTimeout: 1000, socketTimeout: 2000 }),
     ...(process.env.DYNAMODB_ENDPOINT ? { endpoint: process.env.DYNAMODB_ENDPOINT } : {}),
   }) as any);
@@ -76,7 +76,7 @@ const idemItem = (key: string, hash: string, statusCode: number, responseBody: a
   PK: `IDEM#${key}`, SK: 'META', entityType: 'Idempotency', requestHash: hash, statusCode, responseBody,
   ttlEpoch: Math.floor(Date.now() / 1000) + 86400,
 });
-// v4 §3.4 fork guard: every transaction that writes a chained AuditEvent also
+// fork guard: every transaction that writes a chained AuditEvent also
 // conditionally advances this aggregate's AUDIT#HEAD. Two concurrent writers
 // for one aggregate can't both pass (the loser's whole transaction is
 // cancelled), which is what keeps the hash chain linear.
@@ -108,7 +108,7 @@ function makeAudit(entityKey: string, eventType: string, actorId: string, metada
 }
 const demandOf = (s: any, t: string) => s?.demands?.[t] || { needed: 0, inTransit: 0, delivered: 0, remainingDemand: 0 };
 
-// v4 §3.4: canonical hash-chain fields on a non-exempt audit event.
+// canonical hash-chain fields on a non-exempt audit event.
 function chainEvent(ev: any, pk: string, seq: number, prevHash: string) {
   ev.seq = seq; ev.prevHash = prevHash; ev.entityKey = pk;
   ev.eventHash = computeAuditEventHash({
@@ -322,7 +322,7 @@ export class DynamoStore {
     await this._send(new PutCommand({ TableName: TABLE(), Item: auditItem('TELEMETRY#REPLAY', ev) }));
   }
 
-  // v2 §3.1 — 5-item transaction: bundle stock, shelter demand, claim, idem, audit.
+  // — 5-item transaction: bundle stock, shelter demand, claim, idem, audit.
   // Item order is FIXED so CancellationReasons indices are stable:
   // [0] bundle [1] shelter [2] quota [3] surge ConditionCheck [4] claim [5] idem [6] audit
   async createClaimTx({ idemKey, hash, claim, requestedQty, expectedVersion, responseBody, isPriority }: any) {
@@ -421,8 +421,17 @@ export class DynamoStore {
     if (claim.status === 'EXPIRED') return { outcome: 'expired' };
     if (claim.status === 'DELIVERED' || claim.status === 'PARTIALLY_DELIVERED') return { outcome: 'terminal' };
     if (claim.status !== 'CLAIMED') return { outcome: 'alreadyPickedUp' };
+    if ((claim.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
     const hub = await this.getHub(claim.hubId);
-    if (!hub || String(pin) !== String(hub.pickupPin)) return { outcome: 'pinMismatch' };
+    if (!hub || String(pin) !== String(hub.pickupPin)) {
+      try {
+        const { UpdateCommand } = await this._lib();
+        const r2 = await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
+          UpdateExpression: 'ADD pickupAttempts :one', ExpressionAttributeValues: { ':one': 1 }, ReturnValues: 'UPDATED_NEW' }));
+        if ((r2.Attributes?.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
+      } catch { /* best effort */ }
+      return { outcome: 'pinMismatch' };
+    }
     const ev = await this._chainedAudit(`CLAIM#${claimId}`, 'PICKED_UP', actorId, {}, { actorRole, itemType: claim.itemType || 'BLANKET' });
     try {
       await this._send(TW({
@@ -450,7 +459,7 @@ export class DynamoStore {
     return { outcome: 'ok', claim: { ...claim, status: 'PICKED_UP' }, responseBody };
   }
 
-  // v2 §3.4.A — full or partial delivery; remainder held on the claim.
+  // — full or partial delivery; remainder held on the claim.
   async dropoffTx({ claimId, idemKey, hash, deliveredQty, notes, actorId, actorRole, responseBody }: any) {
     const prior = await this.getIdem(idemKey);
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
@@ -646,7 +655,7 @@ export class DynamoStore {
     return { outcome: 'ok', claim: { ...claim, status: 'DELIVERED', remainderQty: 0, resolvedVia: 'returned' }, responseBody };
   }
 
-  // v2 §4 / §7 — dynamic shelter read; condition pins status+shelterId.
+  // — dynamic shelter read; condition pins status+shelterId.
   async rollbackClaim(claimId: string) {
     const claim = await this.getClaim(claimId); // ConsistentRead
     if (!claim) return { outcome: 'notFound' };
@@ -696,7 +705,7 @@ export class DynamoStore {
     return { outcome: 'rolledBack', claim: { ...claim, status: 'EXPIRED' } };
   }
 
-  // v2 §3.2.A / §7
+  //
   async updateShelterTx(id: string, { itemType = 'BLANKET', needed, urgency, expectedVersion, actorId, actorRole }: any) {
     const s = await this.getShelter(id);
     if (!s) return { outcome: 'notFound' };
@@ -867,8 +876,8 @@ export class DynamoStore {
           { Update: {
             TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
             UpdateExpression: 'SET handoffCode = :c, handoffExpiresAt = :e, handoffAttempts = :z, updatedAt = :t',
-            ExpressionAttributeValues: { ':c': code, ':e': handoffExpiresAt, ':z': 0, ':t': nowIso(), ':p': 'PICKED_UP' },
-            ConditionExpression: '#s = :p', ExpressionAttributeNames: { '#s': 'status' },
+            ExpressionAttributeValues: { ':c': code, ':e': handoffExpiresAt, ':z': 0, ':t': nowIso(), ':p': 'PICKED_UP', ':actor': actorId },
+            ConditionExpression: '#s = :p AND volunteerId = :actor', ExpressionAttributeNames: { '#s': 'status' },
           } },
           { Put: { TableName: TABLE(), Item: auditItem(`CLAIM#${claimId}`, ev) } },
           headGuard(ev),
@@ -1057,7 +1066,7 @@ export class DynamoStore {
   }
 
 
-  // v4 §3.1
+  //
   async extendTx({ claimId, idemKey, hash, actorId, actorRole, responseBody }: any) {
     const prior = await this.getIdem(idemKey);
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
@@ -1121,7 +1130,7 @@ export class DynamoStore {
     return { action: 'DONE', checkAt: null, loopCount };
   }
 
-  // v4 §3.2
+  //
   async dispatchTransferTx({ idemKey, hash, transfer, actorId, actorRole, responseBody }: any) {
     const prior = await this.getIdem(idemKey);
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
@@ -1261,7 +1270,7 @@ export class DynamoStore {
     return items.map((i: any) => strip(i)).sort((a: any, b: any) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  // v4 §3.3
+  //
   async closeShelterTx({ shelterId, idemKey, hash, reason, expectedVersion, autoReroute, actorId, actorRole }: any) {
     const prior = await this.getIdem(idemKey);
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
@@ -1373,11 +1382,24 @@ export class DynamoStore {
     return { outcome: 'ok', shelter: await this.getShelter(shelterId) };
   }
 
-  // v4 §3.4/§3.5
+  //
   async verifyAudit({ entityKey }: any = {}) {
     const recent = await this.listAudit({ limit: 100 });
-    const pks: string[] = entityKey ? [entityKey]
-      : [...new Set(recent.items.filter((e: any) => !e.chainExempt).map((e: any) => e.entityKey).filter(Boolean))].slice(0, 20) as string[];
+    let allPks: string[] = [];
+    if (!entityKey) {
+      // Drive verification from every aggregate's HEAD item (bounded by the
+      // number of aggregates), not just the latest 100 events.
+      const { ScanCommand } = await this._lib();
+      const heads: any[] = [];
+      let hk: any = undefined;
+      do {
+        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :h', ExpressionAttributeValues: { ':h': 'AUDIT#HEAD' }, ProjectionExpression: 'PK', ExclusiveStartKey: hk }));
+        heads.push(...(r.Items || [])); hk = r.LastEvaluatedKey;
+      } while (hk);
+      allPks = heads.map((h: any) => h.PK);
+      if (!allPks.length) allPks = [...new Set(recent.items.filter((e: any) => !e.chainExempt).map((e: any) => e.entityKey).filter(Boolean))].slice(0, 20) as string[];
+    }
+    const pks: string[] = entityKey ? [entityKey] : allPks;
     const tamperedEvents: any[] = [];
     let eventsChecked = 0;
     const { QueryCommand } = await this._lib();
@@ -1394,7 +1416,9 @@ export class DynamoStore {
       const { GetCommand } = await this._lib();
       const head = (await this._send(new GetCommand({ TableName: TABLE(), Key: { PK: pk, SK: 'AUDIT#HEAD' }, ConsistentRead: true }))).Item;
       const tail = chain[chain.length - 1];
-      if (head && tail && (head.seq !== tail.seq || head.hash !== tail.eventHash)) {
+      if (!head && tail) {
+        tamperedEvents.push({ pk, sk: tail.SK, seq: tail.seq, reason: 'MISSING_HEAD' });
+      } else if (head && tail && (head.seq !== tail.seq || head.hash !== tail.eventHash)) {
         tamperedEvents.push({ pk, sk: tail.SK, seq: tail.seq, reason: 'HEAD_MISMATCH', storedHash: tail.eventHash, headSeq: head.seq });
       }
       for (let i = 0; i < chain.length; i++) {
@@ -1583,7 +1607,10 @@ export class DynamoStore {
     for (const b of s.bundles) {
       const ev = await this._chainedAudit(`SYSTEM#SEED-${b.bundleId}`, 'SEED_BASELINE', 'system',
         { seedEpochId: epoch, baselineQty: b.totalQty }, { entityId: b.bundleId, itemType: b.itemType, deltaQty: b.totalQty });
-      await this._send(new PutCommand({ TableName: TABLE(), Item: auditItem(`SYSTEM#SEED-${b.bundleId}`, ev) }));
+      await this._send(TW({ TransactItems: [
+        { Put: { TableName: TABLE(), Item: auditItem(`SYSTEM#SEED-${b.bundleId}`, ev) } },
+        headGuard(ev),
+      ] }));
     }
     for (const h of s.hubs) await this._send(new PutCommand({ TableName: TABLE(), Item: hubItem(h) }));
     for (const b of s.bundles) await this._send(new PutCommand({ TableName: TABLE(), Item: bundleItem(b) }));

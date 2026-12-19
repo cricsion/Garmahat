@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-// v4 §3.4: canonical per-aggregate SHA-256 hash chain. Server-side only
+// canonical per-aggregate SHA-256 hash chain. Server-side only
 // (node:crypto) because crypto.subtle is unavailable on non-secure contexts.
 export interface AuditHashInput {
   prevHash: string;

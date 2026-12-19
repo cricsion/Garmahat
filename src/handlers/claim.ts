@@ -10,7 +10,7 @@ const mismatch = () => json(422, {
 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// POST /v1/claims — PLAN v2 §3.1 / §7 (2 server-side retries on contention only).
+// POST /v1/claims — (2 server-side retries on contention only).
 export async function claimHandler(event: any, ctx: any = {}) {
   const store = ctx.store;
   const startedAt = Date.now();

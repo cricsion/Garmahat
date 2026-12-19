@@ -17,7 +17,7 @@ async function guardOwnership(store: any, claimId: string, auth: any) {
   return claim;
 }
 
-// POST /v1/hubs/{hubId}/bundles[ /{bundleId}/restock] (v2 §3.3) — coordinator only.
+// POST /v1/hubs/{hubId}/bundles[ /{bundleId}/restock] — coordinator only.
 async function hubBundleCommand(event: any, store: any, auth: any, seg: string[]) {
   const hubId = decodeURIComponent(seg[2]);
   const idemKey = `${auth.userId}:${requireIdempotencyKey(event)}`;
@@ -59,7 +59,7 @@ async function hubBundleCommand(event: any, store: any, auth: any, seg: string[]
   throw new HttpError(404, 'NOT_FOUND', 'Unknown hub bundle command.');
 }
 
-// POST /v1/claims/{claimId}/{pickup|dropoff|reroute|reassign-remainder|return-remainder} (v2 §3)
+// POST /v1/claims/{claimId}/{pickup|dropoff|reroute|reassign-remainder|return-remainder}
 export async function lifecycleHandler(event: any, ctx: any = {}) {
   const store = ctx.store;
   const seg = segmentsOf(event); // v1 claims {id} {action}
@@ -371,6 +371,7 @@ function mapTx(tx: any, okBody: any, codes: Record<string, string>) {
   if (tx.outcome === 'mismatch') return mismatch();
   if (tx.outcome === 'notFound') return json(404, { errorCode: tx.what === 'targetShelter' ? 'SHELTER_NOT_FOUND' : 'CLAIM_NOT_FOUND', message: 'Not found.' });
   if (tx.outcome === 'pinMismatch') return json(403, { errorCode: 'INVALID_PICKUP_CODE', message: 'Incorrect pickup PIN.' });
+  if (tx.outcome === 'pinLocked') return json(429, { errorCode: 'PICKUP_PIN_LOCKED', message: 'Too many incorrect pickup PIN attempts; ask hub staff to verify the claim.' });
   if (tx.outcome === 'invalidQty') return json(400, { errorCode: 'VALIDATION', message: 'deliveredQty exceeds claimed quantity.' });
   if (tx.outcome === 'demandExceeded') return conflict('TARGET_SHELTER_DEMAND_EXCEEDED', 'Target shelter remaining demand is too low.', { currentRemainingDemand: tx.currentRemainingDemand });
   if (tx.outcome === 'contention') return conflict('CONCURRENT_CONTENTION', 'Concurrent contention; retry shortly.');
@@ -386,7 +387,7 @@ function mapTx(tx: any, okBody: any, codes: Record<string, string>) {
 }
 
 // Lease rollback — invoked by Step Functions (prod) or the local timer.
-// DynamoDB commit happens first; SNS alert is best-effort afterwards (v2 §4).
+// DynamoDB commit happens first; SNS alert is best-effort afterwards.
 export async function leaseRollbackHandler(event: any, ctx: any = {}) {
   const store = ctx.store;
   const claimId = event?.claimId || event?.detail?.claimId;

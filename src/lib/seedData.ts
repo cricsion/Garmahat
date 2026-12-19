@@ -1,6 +1,6 @@
 // Demo seed (v2). Each hub has its own pickup PIN (hub staff quote it to
 // volunteers; the coordinator screen displays them). Shelters carry a
-// per-itemType demands map with materialized remainingDemand (v2 §2), plus
+// per-itemType demands map with materialized remainingDemand, plus
 // legacy neededBlankets/deliveredBlankets projections for BLANKET.
 const demand = (needed: number, delivered = 0, inTransit = 0) => ({
   needed, inTransit, delivered, remainingDemand: needed - delivered - inTransit,

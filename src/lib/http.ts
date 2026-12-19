@@ -57,6 +57,6 @@ export function pathOf(event: any) {
   return event?.requestContext?.http?.path || event?.rawPath || event?.path || '/';
 }
 export function segmentsOf(event: any) {
-  return pathOf(event).split('/').filter(Boolean); // ['v1', ...]
+  return pathOf(event).split('/').filter(Boolean); // ['v1',...]
 }
 export const isIntIn = (v: any, lo: number, hi?: number) => Number.isSafeInteger(v) && v >= lo && (hi === undefined || v <= hi);
