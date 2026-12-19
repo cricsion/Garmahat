@@ -1,4 +1,4 @@
-// Creates the GarmahatCore single table (PLAN §D) — for DynamoDB Local / manual AWS setups.
+// Creates the GarmahatCore single table — for DynamoDB Local / manual AWS setups.
 // SAM users get this table from template.yaml instead.
 import { DynamoDBClient, CreateTableCommand, DescribeTableCommand, UpdateTimeToLiveCommand } from '@aws-sdk/client-dynamodb';
 

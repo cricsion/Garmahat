@@ -1,9 +1,9 @@
-// Automated concurrency proof (PLAN §H.2) — dual target.
+// Automated concurrency proof — dual target.
 //
-//   API_URL=http://localhost:3001            (default, local server)
-//   API_URL=https://<api-id>.execute-api.ap-southeast-2.amazonaws.com \
-//     BEARER_TOKEN=<real Cognito JWT>        (live AWS, see scripts/get_demo_token.mjs)
-//   BASE_URL=...                             (legacy alias for API_URL)
+// API_URL=http://localhost:3001 (default, local server)
+// API_URL=https://<api-id>.execute-api.ap-southeast-2.amazonaws.com \
+// BEARER_TOKEN=<real Cognito JWT> (live AWS, see scripts/get_demo_token.mjs)
+// BASE_URL=... (legacy alias for API_URL)
 //
 // Fires 20 parallel POST /claims against the race bundle (10 units, version 0),
 // asserts 1x 200 / 19x 409 / 0x 500 / finalAvailableQty=0 / version=1, then

@@ -3,10 +3,10 @@
 // demo-auth bypass (production-clean SAM template).
 //
 // Usage:
-//   COGNITO_USER_POOL_ID=ap-southeast-2_xxx COGNITO_CLIENT_ID=yyy \
-//     node scripts/get_demo_token.mjs
-//   # then:
-//   API_URL=https://<api>.execute-api.ap-southeast-2.amazonaws.com BEARER_TOKEN=<printed token> npm run test:race
+// COGNITO_USER_POOL_ID=ap-southeast-2_xxx COGNITO_CLIENT_ID=yyy \
+// node scripts/get_demo_token.mjs
+// # then:
+// API_URL=https://<api>.execute-api.ap-southeast-2.amazonaws.com BEARER_TOKEN=<printed token> npm run test:race
 //
 // Creates the users (volunteer1 / coordinator1) + group membership if missing,
 // sets a permanent password, and runs USER_PASSWORD_AUTH (handling the

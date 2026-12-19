@@ -1,6 +1,6 @@
-// Expanded failure-mode verification suite (12 scenarios: v2 §6, v3 §6, v4 §6).
-//   API_URL=http://localhost:3003        (default: local server)
-//   API_URL=https://<api>.execute-api.ap-southeast-2.amazonaws.com BEARER_TOKEN=<cognito jwt>
+// Expanded failure-mode verification suite (12 deterministic scenarios).
+// API_URL=http://localhost:3003 (default: local server)
+// API_URL=https://<api>.execute-api.ap-southeast-2.amazonaws.com BEARER_TOKEN=<cognito jwt>
 // Runs 12 deterministic scenarios and exits 0 only if every assertion passes.
 const rawBase = (process.env.API_URL || 'http://localhost:3001').replace(/\/$/, '');
 const BASE = rawBase.endsWith('/v1') ? rawBase : `${rawBase}/v1`;
@@ -140,7 +140,7 @@ async function scenario4() {
     final = await req('GET', `/claims/${claimId}`);
   }
   check('exactly one winner (PICKED_UP|EXPIRED)', 'one of', final.body.status, ['PICKED_UP', 'EXPIRED'].includes(final.body.status));
-  const inv = await req('GET', '/system/invariant');
+  const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('invariant balanced', true, inv.body.balanced, inv.body.balanced === true);
   check('invariant totalDrift', 0, inv.body.totalDrift, inv.body.totalDrift === 0);
 }
@@ -210,7 +210,7 @@ async function scenario7() {
   check('B quota incremented', 1, qB?.activeClaimCount, qB?.activeClaimCount === 1);
   const drop = await req('POST', `/claims/${c2.body.claimId}/dropoff`, { deliveredQty: 10 }, crypto.randomUUID(), 'handoff-B');
   check('B dropoff 200', 200, drop.status, drop.status === 200);
-  const inv = await req('GET', '/system/invariant');
+  const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('stockDrift', 0, inv.body.stockDrift, inv.body.stockDrift === 0);
   check('custodyDrift', 0, inv.body.custodyDrift, inv.body.custodyDrift === 0);
   check('balanced', true, inv.body.balanced, inv.body.balanced === true);
@@ -247,7 +247,7 @@ async function scenario9() {
   const body = { sourceHubId: 'HUB-KOL-02', sourceBundleId: 'BND-20261217-03', targetHubId: 'HUB-KOL-01', targetBundleId: 'BND-20261217-01', itemType: 'BLANKET', qty: 10 };
   const d = await req('POST', '/transfers', body, key, 'chaos-coordinator', 'COORDINATOR');
   check('dispatch 200', 200, d.status, d.status === 200);
-  const inv1 = await req('GET', '/system/invariant');
+  const inv1 = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('mid-transit stockDrift', 0, inv1.body.stockDrift, inv1.body.stockDrift === 0);
   check('mid-transit transferInTransit', 10, inv1.body.totals?.transferInTransitQty, inv1.body.totals?.transferInTransitQty === 10);
   const key2 = crypto.randomUUID();
@@ -259,7 +259,7 @@ async function scenario9() {
   check('target hub totalQty +10', a0.totalQty + 10, a1?.totalQty, a1?.totalQty === a0.totalQty + 10);
   const dup = await req('POST', `/transfers/${d.body.transferId}/receive`, {}, key2, 'chaos-coordinator', 'COORDINATOR');
   check('duplicate receive replays 200', 200, dup.status, dup.status === 200);
-  const inv2 = await req('GET', '/system/invariant');
+  const inv2 = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('post-receive stockDrift', 0, inv2.body.stockDrift, inv2.body.stockDrift === 0);
   check('post-receive transferInTransit', 0, inv2.body.totals?.transferInTransitQty, inv2.body.totals?.transferInTransitQty === 0);
 }
@@ -279,7 +279,7 @@ async function scenario10() {
   const blocked = await claimAs('evac-vol2', 'BND-20261217-01', 'SHL-HOWRAH-04', 'BLANKET', 5, 4, true);
   check('new claim 409', 409, blocked.status, blocked.status === 409);
   check('SHELTER_CLOSED errorCode', 'SHELTER_CLOSED', blocked.body.errorCode, blocked.body.errorCode === 'SHELTER_CLOSED');
-  const inv = await req('GET', '/system/invariant');
+  const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('stockDrift', 0, inv.body.stockDrift, inv.body.stockDrift === 0);
   check('custodyDrift', 0, inv.body.custodyDrift, inv.body.custodyDrift === 0);
   const ver2 = (await shelter('SHL-HOWRAH-04')).version;
@@ -293,7 +293,7 @@ async function scenario11() {
   await seed();
   const v1 = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('clean verify verified', true, v1.body.verified, v1.body.verified === true);
-  const tl = await req('GET', '/system/timeline');
+  const tl = await req('GET', '/system/timeline', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('timeline projectionDrift', 0, tl.body.projectionDrift, tl.body.projectionDrift === 0);
   check('timeline has frames', '> 0', tl.body.frames?.length, (tl.body.frames?.length || 0) > 0);
   const tamper = await req('POST', '/ops/audit/simulate-tamper', {}, undefined, 'chaos-coordinator', 'COORDINATOR');
@@ -301,7 +301,7 @@ async function scenario11() {
   const v2 = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('post-tamper verified false', false, v2.body.verified, v2.body.verified === false);
   check('tampered seq detected', 2, v2.body.tamperedEvents?.[0]?.seq, v2.body.tamperedEvents?.[0]?.seq === 2);
-  const inv = await req('GET', '/system/invariant');
+  const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('stockDrift after tamper', 0, inv.body.stockDrift, inv.body.stockDrift === 0);
   check('custodyDrift after tamper', 0, inv.body.custodyDrift, inv.body.custodyDrift === 0);
 }
@@ -336,7 +336,7 @@ async function scenario12() {
   check('DLQ replay 200', 200, rep.status, rep.status === 200);
   const after = await waitFor(async () => { const r = await req('GET', '/ops/dlq', undefined, undefined, 'chaos-coordinator', 'COORDINATOR'); return (r.body.depth || 0) < (before || 1) ? r.body.depth : null; }, 'dlq drained');
   check('DLQ drained', 'lower than before', after ?? 'unchanged', (before || 0) > 0 && after !== null && after < before);
-  const inv = await req('GET', '/system/invariant');
+  const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('invariant balanced after ops', true, inv.body.balanced, inv.body.balanced === true);
 }
 

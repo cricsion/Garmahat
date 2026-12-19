@@ -47,7 +47,7 @@ await doc.send(new PutCommand({ TableName, Item: {
   minUrgencyDuringSurge: 'HIGH', surgeReason: null,
   currentSeedEpochId: epoch, version: 0, updatedAt: now(), updatedBy: 'seed',
 } }));
-// v4 §3.5: one hash-chained SEED_BASELINE per seeded bundle so the CQRS
+// one hash-chained SEED_BASELINE per seeded bundle so the CQRS
 // timeline starts clean (projectionDrift 0) right after `npm run seed`.
 for (const b of s.bundles) {
   const createdAt = now();
@@ -62,5 +62,6 @@ for (const b of s.bundles) {
     itemType: b.itemType, deltaQty: b.totalQty, latencyMs: null, metadata: { seedEpochId: epoch, baselineQty: b.totalQty },
     createdAt, timestamp: createdAt, seq, prevHash, eventHash, chainExempt: false, seedEpochId: epoch,
   } }));
+  await doc.send(new PutCommand({ TableName, Item: { PK: pk, SK: 'AUDIT#HEAD', seq, hash: eventHash, updatedAt: createdAt } }));
 }
 console.log(`seeded ${s.hubs.length} hubs, ${s.bundles.length} bundles, ${s.shelters.length} shelters (+ baseline audit, epoch ${epoch}) into ${TableName}`);

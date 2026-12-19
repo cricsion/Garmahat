@@ -1,4 +1,4 @@
-// Pure-function unit tests (PLAN §H CI "Unit Tests" stage).
+// Pure-function unit tests (CI "Unit Tests" stage).
 const { computeAuditEventHash, ceilToSecondIso } = await import('../build/lib/auditChain.js');
 const { encodeToken, decodeToken } = await import('../build/lib/domain.js');
 const { classifyRecord, executionArnFor } = await import('../build/lambdas/streamRelay.js');
