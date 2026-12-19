@@ -10,4 +10,3 @@ export async function getStore() {
   }
   return _store;
 }
-export function getLocalStoreSingleton() { return _store; }

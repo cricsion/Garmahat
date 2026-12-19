@@ -12,3 +12,4 @@ dist/
 !.env.example
 *.tsbuildinfo
 coverage/
+.codegraph/

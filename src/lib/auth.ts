@@ -50,8 +50,3 @@ function demoIdentity(h: Record<string, string>) {
     return { userId, role, source: 'demo' };
   }
 }
-
-export function requireRole(auth, ...roles) {
-  if (!auth.userId) return false;
-  return roles.includes(auth.role);
-}

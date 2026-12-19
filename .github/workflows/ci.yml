@@ -37,7 +37,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node 20
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -68,7 +68,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node 20
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -131,13 +131,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node 20
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: npm
 
+      - name: Check AWS credentials
+        id: creds
+        env:
+          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$AWS_KEY" ] && [ -n "$AWS_SECRET" ]; then
+            echo "available=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS credentials are not configured - skipping deploy steps (add AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repo secrets to enable)."
+          fi
       - name: Configure AWS credentials
+        if: steps.creds.outputs.available == '1'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -145,23 +158,29 @@ jobs:
           aws-region: ap-southeast-2
 
       - name: Set up SAM CLI
+        if: steps.creds.outputs.available == '1'
         uses: aws-actions/setup-sam@v2
 
       - name: Install dependencies
+        if: steps.creds.outputs.available == '1'
         run: npm ci
 
       - name: Build
+        if: steps.creds.outputs.available == '1'
         run: npm run build
 
       - name: SAM build
+        if: steps.creds.outputs.available == '1'
         run: sam build
 
       - name: SAM deploy to staging
+        if: steps.creds.outputs.available == '1'
         # Explicit flags (non-interactive): samconfig.toml `default` is prod,
         # so staging overrides stack/prefix/Stage here instead.
         run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true" --region ap-southeast-2 --no-confirm-changeset
 
       - name: Capture staging stack outputs
+        if: steps.creds.outputs.available == '1'
         id: staging-outputs
         run: |
           API_URL_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
@@ -178,12 +197,14 @@ jobs:
           echo "COGNITO_CLIENT_ID=$USER_POOL_CLIENT_ID_VALUE" >> "$GITHUB_ENV"
 
       - name: Seed staging demo data
+        if: steps.creds.outputs.available == '1'
         env:
           TABLE_NAME: GarmahatCore-staging
           AWS_REGION: ap-southeast-2
         run: npm run seed
 
       - name: Mint staging volunteer token
+        if: steps.creds.outputs.available == '1'
         env:
           COGNITO_USER_POOL_ID: ${{ steps.staging-outputs.outputs.user-pool-id }}
           COGNITO_CLIENT_ID: ${{ steps.staging-outputs.outputs.user-pool-client-id }}
@@ -202,12 +223,14 @@ jobs:
           echo "BEARER_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       - name: Run race test against staging
+        if: steps.creds.outputs.available == '1'
         env:
           API_URL: ${{ steps.staging-outputs.outputs.api-url }}
           BEARER_TOKEN: ${{ env.BEARER_TOKEN }}
         run: npm run test:race
 
       - name: Build frontend against staging API and sync to S3
+        if: steps.creds.outputs.available == '1'
         env:
           VITE_API_URL: ${{ steps.staging-outputs.outputs.api-url }}
         run: |
@@ -232,13 +255,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Node 20
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: npm
 
+      - name: Check AWS credentials
+        id: creds
+        env:
+          AWS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -n "$AWS_KEY" ] && [ -n "$AWS_SECRET" ]; then
+            echo "available=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS credentials are not configured - skipping deploy steps (add AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY repo secrets to enable)."
+          fi
       - name: Configure AWS credentials
+        if: steps.creds.outputs.available == '1'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -246,23 +282,29 @@ jobs:
           aws-region: ap-southeast-2
 
       - name: Set up SAM CLI
+        if: steps.creds.outputs.available == '1'
         uses: aws-actions/setup-sam@v2
 
       - name: Install dependencies
+        if: steps.creds.outputs.available == '1'
         run: npm ci
 
       - name: Build
+        if: steps.creds.outputs.available == '1'
         run: npm run build
 
       - name: SAM build
+        if: steps.creds.outputs.available == '1'
         run: sam build
 
       - name: SAM deploy to prod
+        if: steps.creds.outputs.available == '1'
         # Uses samconfig.toml [default.deploy]: stack garmahat, ap-southeast-2,
         # Stage=prod. Runs only after the staging race test has passed.
         run: sam deploy --config-env default --no-confirm-changeset
 
       - name: Build frontend against prod API and sync to S3
+        if: steps.creds.outputs.available == '1'
         run: |
           API_URL_VALUE=$(aws cloudformation describe-stacks --stack-name garmahat --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
           BUCKET=$(aws cloudformation describe-stacks --stack-name garmahat --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='WebsiteBucket'].OutputValue" --output text)

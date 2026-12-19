@@ -1389,6 +1389,43 @@ Resources:
           - ApiAccessLogGroup
           - Arn
         Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength","integrationErrorMessage":"$context.integrationErrorMessage"}'
+  CoordinatorAlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref CoordinatorAlerts
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref CoordinatorAlerts
+
+  # v4 §4: a watchdog execution that fails must not silently strand a lease.
+  LeaseWatchdogFailureRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub garmahat-${Stage}-watchdog-failed
+      Description: Step Functions LeaseWatchdog execution failed/timed out - page the coordinator.
+      EventPattern:
+        source:
+          - aws.states
+        detail-type:
+          - Step Functions Execution Status Change
+        detail:
+          status:
+            - FAILED
+            - TIMED_OUT
+            - ABORTED
+          stateMachineArn:
+            - !Ref LeaseWatchdogStateMachine
+      Targets:
+        - Id: CoordinatorAlerts
+          Arn: !Ref CoordinatorAlerts
+
   DeadLetterQueueAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:

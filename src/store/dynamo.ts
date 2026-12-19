@@ -262,7 +262,6 @@ export class DynamoStore {
     return strip(r.Item);
   }
   async updateConfig({ surgeMode, surgeReason, expectedVersion, actorId, actorRole }: any) {
-    const { UpdateCommand } = await this._lib();
     const ev = await this._chainedAudit('SYSTEM#CONFIG', surgeMode ? 'SURGE_MODE_ENABLED' : 'SURGE_MODE_DISABLED', actorId, { surgeReason: surgeReason ?? null }, { actorRole, entityId: 'CONFIG' });
     try {
       // One ACID transaction: config update + hash-chained audit event.
@@ -1475,7 +1474,6 @@ export class DynamoStore {
     return { tampered: true, pk: 'SYSTEM#TAMPER-DEMO', seq: second.seq };
   }
 
-  async getTransferHeadForTest() { return null; }
 
   // Consistent, paginated snapshot: this endpoint is the P1 corruption
   // detector, so it must not combine stale pages.

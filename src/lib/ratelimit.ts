@@ -33,4 +33,3 @@ export function rateLimitExceeded(auth: any, event: any): { status: number; body
   }
   return null;
 }
-export function resetRateLimitsForTests() { buckets.clear(); }
