@@ -2,7 +2,7 @@
   "name": "garmahat",
   "version": "1.0.0",
   "private": true,
-  "description": "Garmahat — fault-tolerant winter relief dispatch engine (PLAN.md)",
+  "description": "Garmahat — fault-tolerant winter relief dispatch engine",
   "type": "module",
   "engines": {
     "node": ">=20"

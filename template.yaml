@@ -7,6 +7,14 @@ Parameters:
     Default: GarmahatCore
     AllowedPattern: '^[A-Za-z0-9_.-]{3,255}$'
     Description: DynamoDB table name (use a distinct name for staging to share one account).
+  CanaryType:
+    Type: String
+    Default: Canary10Percent5Minutes
+    AllowedValues:
+      - Canary10Percent5Minutes
+      - Canary10Percent30Seconds
+      - AllAtOnce
+    Description: CodeDeploy traffic-shift type (30s/AllAtOnce for staging, 5 minutes for prod).
   Stage:
     Type: String
     Default: prod
@@ -669,7 +677,7 @@ Resources:
             Ref: DeadLetterQueue
       AutoPublishAlias: live
       DeploymentPreference:
-        Type: Canary10Percent5Minutes
+        Type: !Ref CanaryType
         Alarms:
         - Ref: QueryErrorsAlarm
       Events:
@@ -960,7 +968,7 @@ Resources:
         - Arn
       AutoPublishAlias: live
       DeploymentPreference:
-        Type: Canary10Percent5Minutes
+        Type: !Ref CanaryType
         Alarms:
         - Ref: ClaimErrorsAlarm
       Events:
@@ -1006,7 +1014,7 @@ Resources:
             Ref: AllowDemoReset
       AutoPublishAlias: live
       DeploymentPreference:
-        Type: Canary10Percent5Minutes
+        Type: !Ref CanaryType
         Alarms:
         - Ref: LifecycleErrorsAlarm
       Events:
@@ -1403,8 +1411,13 @@ Resources:
               Service: events.amazonaws.com
             Action: sns:Publish
             Resource: !Ref CoordinatorAlerts
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !GetAtt LeaseWatchdogFailureRule.Arn
 
-  # v4 §4: a watchdog execution that fails must not silently strand a lease.
+  #: a watchdog execution that fails must not silently strand a lease.
   LeaseWatchdogFailureRule:
     Type: AWS::Events::Rule
     Properties:

@@ -1,4 +1,4 @@
-# CI/CD — PLAN §H.3: Lint & Typecheck -> Unit/Build checks ->
+# CI/CD —: Lint & Typecheck -> Unit/Build checks ->
 # SAM Build & Deploy Staging -> race_test vs Staging -> SAM Deploy Prod.
 #
 # Deploy jobs require the repo secrets AWS_ACCESS_KEY_ID and
@@ -13,7 +13,12 @@ on:
   push:
     branches:
       - main
+    # Docs-only pushes (.md) skip the pipeline entirely.
+    paths-ignore:
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '**.md'
 
 permissions:
   contents: read
@@ -94,7 +99,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "Waiting for http://localhost:3001/v1/health ..."
+          echo "Waiting for http://localhost:3001/v1/health..."
           healthy=""
           for i in $(seq 1 30); do
             if curl -fsS -H "Authorization: Bearer demo-volunteer" http://localhost:3001/v1/health; then
@@ -180,7 +185,7 @@ jobs:
         if: steps.creds.outputs.available == '1'
         # Explicit flags (non-interactive): samconfig.toml `default` is prod,
         # so staging overrides stack/prefix/Stage here instead.
-        run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true" --region ap-southeast-2 --no-confirm-changeset
+        run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true CanaryType=Canary10Percent30Seconds" --region ap-southeast-2 --no-confirm-changeset
 
       - name: Capture staging stack outputs
         if: steps.creds.outputs.available == '1'
@@ -214,15 +219,17 @@ jobs:
           AWS_REGION: ap-southeast-2
         run: |
           # Script prints `# role` comment lines, then the volunteer token
-          # first (followed by a coordinator token): keep the first token line.
-          # Mask EVERY token the script prints (three demo users now).
-          while IFS= read -r TOK; do echo "::add-mask::$TOK"; done < <(node scripts/get_demo_token.mjs | grep -v '^#')
-          TOKEN=$(node scripts/get_demo_token.mjs | grep -v '^#' | head -1)
+          # first (followed by volunteer2 and coordinator). Capture once, mask
+          # every non-empty token line, and keep the first one.
+          TOKENS=$(node scripts/get_demo_token.mjs | grep -v '^#' | grep -v '^$' || true)
+          while IFS= read -r TOK; do
+            [ -n "$TOK" ] && echo "::add-mask::$TOK"
+          done <<< "$TOKENS"
+          TOKEN=$(printf '%s\n' "$TOKENS" | head -1)
           if [ -z "$TOKEN" ]; then
             echo "Failed to mint a staging demo token" >&2
             exit 1
           fi
-          echo "::add-mask::$TOKEN"
           echo "BEARER_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       - name: Run race test against staging
