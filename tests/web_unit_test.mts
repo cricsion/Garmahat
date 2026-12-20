@@ -30,7 +30,7 @@ check('loadQueue: empty / corrupt / non-array -> []', () => {
 });
 
 check('loadQueue: SYNCING entries are normalized to QUEUED (and persisted)', () => {
-  const entry: QueuedMutation = { idempotencyKey: 'k1', method: 'POST', path: 'claims', body: {}, createdAt: 't', attempts: 1, status: 'SYNCING' };
+  const entry: QueuedMutation = { idempotencyKey: 'k1', method: 'POST', path: 'claims', body: {}, createdAt: 't', attempts: 1, status: 'SYNCING', authHeaders: { authorization: 'Bearer x' } };
   saveQueue([entry]);
   const loaded = loadQueue();
   assert.equal(loaded[0].status, 'QUEUED');
@@ -51,9 +51,28 @@ check('enqueue / patchEntry / removeEntry persist', () => {
 
 check('enqueue preserves the captured identity fields', () => {
   saveQueue([]);
-  const q = enqueue([], { idempotencyKey: 'k3', role: 'COORDINATOR', authHeader: 'Bearer x', method: 'PATCH', path: 'shelters/S1', body: {} });
-  assert.equal(q[0].role, 'COORDINATOR');
-  assert.equal(JSON.parse(mem.get(QUEUE_KEY)!)[0].authHeader, 'Bearer x');
+  const authHeaders = { authorization: 'Bearer x', 'x-demo-user-id': 'vol-2', 'x-demo-role': 'VOLUNTEER' };
+  const q = enqueue([], { idempotencyKey: 'k3', role: 'VOLUNTEER', authHeaders, method: 'PATCH', path: 'shelters/S1', body: {} });
+  assert.equal(q[0].role, 'VOLUNTEER');
+  assert.deepEqual(JSON.parse(mem.get(QUEUE_KEY)!)[0].authHeaders, authHeaders);
+});
+
+check('loadQueue drops legacy/corrupt entries but keeps valid ones', () => {
+  saveQueue([]);
+  mem.set(QUEUE_KEY, JSON.stringify([
+    { idempotencyKey: 'legacy', method: 'POST', path: 'claims', body: {}, status: 'QUEUED', authHeader: 'Bearer old' },
+    { idempotencyKey: 'bad-header', method: 'POST', path: 'claims', body: {}, status: 'QUEUED', authHeaders: { authorization: 'a\nb' } },
+    { idempotencyKey: 'ok', method: 'POST', path: 'claims', body: {}, status: 'QUEUED', authHeaders: { authorization: 'Bearer ok' } },
+  ]));
+  const q = loadQueue();
+  assert.deepEqual(q.map((x) => x.idempotencyKey), ['ok']);
+});
+
+check('saveQueue never throws when storage is unavailable', () => {
+  const real = (globalThis as any).localStorage;
+  (globalThis as any).localStorage = { getItem: () => null, setItem: () => { throw new Error('QuotaExceeded'); }, removeItem: () => {} };
+  try { saveQueue([{ idempotencyKey: 'k', method: 'POST', path: 'p', body: {}, createdAt: 't', attempts: 0, status: 'QUEUED' }]); }
+  finally { (globalThis as any).localStorage = real; }
 });
 
 check('generateIdempotencyKey: uses crypto.randomUUID when available', () => {

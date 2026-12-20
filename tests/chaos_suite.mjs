@@ -64,7 +64,8 @@ async function scenario1() {
   const winner = outcomes.find((o) => o.status === 200);
   check('count(200)', 1, n(200), n(200) === 1);
   check('count(409)', 19, n(409), n(409) === 19);
-  check('count(500)', 0, n(500), n(500) === 0);
+  const n500 = outcomes.filter((o) => o.status >= 500).length;
+  check('count(5xx)', 0, n500, n500 === 0);
   const b = await bundle();
   check('bundle.availableQty', 0, b?.availableQty, b?.availableQty === 0);
   const sh = await shelter('SHL-HOWRAH-04');
@@ -133,6 +134,9 @@ async function scenario4() {
   const pickup = req('POST', `/claims/${claimId}/pickup`, { pickupCode: PIN }, crypto.randomUUID()); // races the SFN/local timer
   const picked = await pickup;
   check('pickup no 500', true, picked.status, picked.status < 500);
+  check('pickup participated (200 or lease/status conflict)', '200|LEASE_EXPIRED|CLAIM_TERMINAL',
+    `${picked.status}:${picked.body.errorCode || picked.body.status || ''}`,
+    picked.status === 200 || ['LEASE_EXPIRED', 'CLAIM_TERMINAL'].includes(picked.body.errorCode));
   // SFN rollback is async (wait + invoke + DynamoDB): poll for a settled status.
   let final = await req('GET', `/claims/${claimId}`);
   for (let i = 0; i < 20 && !['PICKED_UP', 'EXPIRED'].includes(final.body.status); i++) {
@@ -274,8 +278,10 @@ async function scenario10() {
   const close = await req('POST', '/shelters/SHL-HOWRAH-04/close', { reason: 'Flooding / power loss', expectedVersion: ver, autoReroute: true }, crypto.randomUUID(), 'chaos-coordinator', 'COORDINATOR');
   check('close 200', 200, close.status, close.status === 200);
   check('totalAffected', 2, close.body.summary?.totalAffected, close.body.summary?.totalAffected === 2);
-  check('rerouted + manual == affected', 2, (close.body.summary?.rerouted || 0) + (close.body.summary?.needsManualAction || 0),
-    (close.body.summary?.rerouted || 0) + (close.body.summary?.needsManualAction || 0) === 2);
+  check('reroute report consistent', 'sum==affected & manual claims flagged', `${close.body.summary?.rerouted || 0}+${close.body.summary?.needsManualAction || 0}`,
+    (close.body.summary?.rerouted || 0) + (close.body.summary?.needsManualAction || 0) === 2
+    && (close.body.results || []).filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length === (close.body.summary?.needsManualAction || 0)
+    && (close.body.results || []).filter((r) => r.outcome === 'REROUTED').length === (close.body.summary?.rerouted || 0));
   const blocked = await claimAs('evac-vol2', 'BND-20261217-01', 'SHL-HOWRAH-04', 'BLANKET', 5, 4, true);
   check('new claim 409', 409, blocked.status, blocked.status === 409);
   check('SHELTER_CLOSED errorCode', 'SHELTER_CLOSED', blocked.body.errorCode, blocked.body.errorCode === 'SHELTER_CLOSED');
@@ -291,11 +297,17 @@ async function scenario10() {
 async function scenario11() {
   console.log('\nScenario 11: hash-chain tamper detection + time-travel replay');
   await seed();
+  // Exercise operational event types BEFORE checking the projection: a fold
+  // bug in CLAIM_LOCKED/PICKED_UP/PARTIAL_DROPOFF must be able to fail here.
+  const tc = await claimAs('tt-vol', RACE_BUNDLE, 'SHL-HOWRAH-04', 'BLANKET', 10, 0, false);
+  await req('POST', `/claims/${tc.body.claimId}/pickup`, { pickupCode: PIN }, crypto.randomUUID(), 'tt-vol');
+  await req('POST', `/claims/${tc.body.claimId}/dropoff`, { deliveredQty: 7 }, crypto.randomUUID(), 'tt-vol');
   const v1 = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('clean verify verified', true, v1.body.verified, v1.body.verified === true);
   const tl = await req('GET', '/system/timeline', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('timeline projectionDrift', 0, tl.body.projectionDrift, tl.body.projectionDrift === 0);
   check('timeline has frames', '> 0', tl.body.frames?.length, (tl.body.frames?.length || 0) > 0);
+  check('timeline replayed operational events', '> 8', tl.body.frames?.length, (tl.body.frames?.length || 0) > 8);
   const tamper = await req('POST', '/ops/audit/simulate-tamper', {}, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('simulate-tamper 200', 200, tamper.status, tamper.status === 200);
   const v2 = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
@@ -332,8 +344,14 @@ async function scenario12() {
   check('inject-fault 200', 200, inj.status, inj.status === 200);
   const before = await waitFor(async () => { const r = await req('GET', '/ops/dlq', undefined, undefined, 'chaos-coordinator', 'COORDINATOR'); return (r.body.depth || 0) > 0 ? r.body.depth : 0; }, 'dlq depth');
   check('DLQ depth > 0', '> 0', before, (before || 0) > 0);
-  const rep = await req('POST', '/ops/dlq/replay', { replayAll: true }, undefined, 'chaos-coordinator', 'COORDINATOR');
-  check('DLQ replay 200', 200, rep.status, rep.status === 200);
+  // SQS is eventually consistent: the message can be counted but not yet
+  // receivable, so retry the idempotent replay until one message is processed.
+  const rep = await waitFor(async () => {
+    const r = await req('POST', '/ops/dlq/replay', { replayAll: true }, undefined, 'chaos-coordinator', 'COORDINATOR');
+    return (r.body.replayed || 0) >= 1 ? r : (r.status === 200 ? null : r);
+  }, 'dlq replay', 8, 1000);
+  check('DLQ replay 200', 200, rep?.status, rep?.status === 200);
+  check('DLQ replay processed >= 1', '>= 1', rep?.body?.replayed, (rep?.body?.replayed || 0) >= 1);
   const after = await waitFor(async () => { const r = await req('GET', '/ops/dlq', undefined, undefined, 'chaos-coordinator', 'COORDINATOR'); return (r.body.depth || 0) < (before || 1) ? r.body.depth : null; }, 'dlq drained');
   check('DLQ drained', 'lower than before', after ?? 'unchanged', (before || 0) > 0 && after !== null && after < before);
   const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');

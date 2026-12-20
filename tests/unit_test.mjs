@@ -9,8 +9,8 @@ const check = (name, cond, detail = '') => { console.log(`${cond ? 'PASS' : 'FAI
 
 // computeAuditEventHash: exact canonical formula
 const input = { prevHash: 'GENESIS', pk: 'CLAIM#C1', seq: 1, eventType: 'CLAIM_LOCKED', entityId: 'C1', actorId: 'u1', itemType: 'BLANKET', deltaQty: 10, createdAt: '2026-12-18T00:00:00.000Z' };
-const canonical = ['GENESIS', 'CLAIM#C1', '1', 'CLAIM_LOCKED', 'C1', 'u1', 'BLANKET', '10', '2026-12-18T00:00:00.000Z'].join('|');
-check('audit hash = sha256(canonical)', computeAuditEventHash(input) === createHash('sha256').update(canonical).digest('hex'));
+const canonical = ['GENESIS', 'CLAIM#C1', '1', 'CLAIM_LOCKED', 'C1', 'u1', 'BLANKET', '10', '2026-12-18T00:00:00.000Z'].map((f) => `${f.length}:${f}`).join('');
+check('audit hash = sha256(length-prefixed canonical)', computeAuditEventHash(input) === createHash('sha256').update(canonical).digest('hex'));
 check('audit hash changes with seq', computeAuditEventHash({ ...input, seq: 2 }) !== computeAuditEventHash(input));
 check('audit hash null itemType == empty', computeAuditEventHash({ ...input, itemType: null }) === computeAuditEventHash({ ...input, itemType: '' }));
 
