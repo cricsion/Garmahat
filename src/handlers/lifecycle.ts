@@ -20,9 +20,9 @@ async function guardOwnership(store: any, claimId: string, auth: any) {
 // POST /v1/hubs/{hubId}/bundles[ /{bundleId}/restock] — coordinator only.
 async function hubBundleCommand(event: any, store: any, auth: any, seg: string[]) {
   const hubId = decodeURIComponent(seg[2]);
+  if (auth.role !== 'COORDINATOR') throw new HttpError(403, 'FORBIDDEN', 'COORDINATOR role required.');
   const idemKey = `${auth.userId}:${requireIdempotencyKey(event)}`;
   const body = parseBody(event);
-  if (auth.role !== 'COORDINATOR') throw new HttpError(403, 'FORBIDDEN', 'COORDINATOR role required.');
   if (seg.length === 4) {
     const { itemType = 'BLANKET', qty, sizeMix } = body;
     if (!['BLANKET', 'JACKET', 'THERMAL_KIT'].includes(itemType)) throw new HttpError(400, 'VALIDATION', 'itemType must be BLANKET, JACKET or THERMAL_KIT.');
@@ -50,7 +50,11 @@ async function hubBundleCommand(event: any, store: any, auth: any, seg: string[]
     const hash = requestHash({ route: 'POST /v1/hubs/{hubId}/bundles/{bundleId}/restock', hubId, bundleId, ...body });
     const responseBody = { hubId, bundleId, addedQty };
     const tx = await store.restockTx({ hubId, bundleId, addedQty, idemKey, hash, actorId: auth.userId, actorRole: auth.role, responseBody });
-    if (tx.outcome === 'ok') return json(200, { ...tx.bundle, sourceNote: sourceNote ? String(sourceNote).slice(0, 120) : null });
+    if (tx.outcome === 'ok') {
+      const out = { ...tx.bundle, sourceNote: sourceNote ? String(sourceNote).slice(0, 120) : null };
+      await store.updateIdem(idemKey, hash, 200, out).catch(() => null);
+      return json(200, out);
+    }
     if (tx.outcome === 'replay') return replayOf(tx.record);
     if (tx.outcome === 'mismatch') return mismatch();
     if (tx.outcome === 'notFound') throw new HttpError(404, 'BUNDLE_NOT_FOUND', `Bundle ${bundleId} not found at ${hubId}.`);
@@ -78,6 +82,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
         const { sourceHubId, sourceBundleId, targetHubId, targetBundleId, itemType = 'BLANKET', qty } = body;
         if (!sourceHubId || !sourceBundleId || !targetHubId || !targetBundleId) throw new HttpError(400, 'VALIDATION', 'source/target hub and bundle IDs are required.');
         if (!['BLANKET', 'JACKET', 'THERMAL_KIT'].includes(itemType)) throw new HttpError(400, 'VALIDATION', 'itemType must be BLANKET, JACKET or THERMAL_KIT.');
+        if (!(await store.getHub(targetHubId))) throw new HttpError(404, 'HUB_NOT_FOUND', `Target hub ${targetHubId} not found.`);
         if (sourceHubId === targetHubId || sourceBundleId === targetBundleId) throw new HttpError(400, 'INVALID_TRANSFER_ROUTE', 'Source and target must differ.');
         if (!isIntIn(qty, 1, 500)) throw new HttpError(400, 'VALIDATION', 'qty must be an integer between 1 and 500.');
         const transferId = `TRF-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1e4)}`;
@@ -98,10 +103,14 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       if (op === 'receive') {
         const responseBody = { transferId, status: 'COMPLETED' };
         const tx = await store.receiveTransferTx({ transferId, idemKey, hash, actorId: auth.userId, actorRole: auth.role, responseBody });
-        if (tx.outcome === 'ok') return json(200, { ...tx.transfer });
+        if (tx.outcome === 'ok') {
+          await store.updateIdem(idemKey, hash, 200, { ...tx.transfer }).catch(() => null);
+          return json(200, { ...tx.transfer });
+        }
         if (tx.outcome === 'replay') return replayOf(tx.record);
         if (tx.outcome === 'mismatch') return mismatch();
         if (tx.outcome === 'notFound') throw new HttpError(404, 'TRANSFER_NOT_FOUND', 'Transfer not found.');
+        if (tx.outcome === 'targetMissing') throw new HttpError(404, 'BUNDLE_NOT_FOUND', `Target bundle ${body.targetBundleId || ''} not found at ${''}`);
         if (tx.outcome === 'targetMismatch') return conflict('TARGET_ITEMTYPE_MISMATCH', 'Target bundle holds a different itemType.');
         if (tx.outcome === 'insufficientTotal') return conflict('SOURCE_TOTAL_EXHAUSTED', 'Source totalQty is below the transfer qty.');
         if (tx.outcome === 'contention') return conflict('CONCURRENT_CONTENTION', 'Concurrent contention on the transfer; retry shortly.');
@@ -110,7 +119,10 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       if (op === 'cancel') {
         const responseBody = { transferId, status: 'CANCELLED' };
         const tx = await store.cancelTransferTx({ transferId, idemKey, hash, actorId: auth.userId, actorRole: auth.role, responseBody });
-        if (tx.outcome === 'ok') return json(200, { ...tx.transfer });
+        if (tx.outcome === 'ok') {
+          await store.updateIdem(idemKey, hash, 200, { ...tx.transfer }).catch(() => null);
+          return json(200, { ...tx.transfer });
+        }
         if (tx.outcome === 'replay') return replayOf(tx.record);
         if (tx.outcome === 'mismatch') return mismatch();
         if (tx.outcome === 'notFound') throw new HttpError(404, 'TRANSFER_NOT_FOUND', 'Transfer not found.');
@@ -120,6 +132,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       throw new HttpError(404, 'NOT_FOUND', 'Unknown transfer command.');
     } catch (e: any) {
       if (e instanceof HttpError) return json(e.status, errorBody(e));
+      if (e?.name === 'ValidationException') return json(400, { errorCode: 'VALIDATION', message: String(e.message).slice(0, 300) });
       console.error(JSON.stringify({ outcome: 'transfer_error', error: String(e), stack: e.stack }));
       return json(500, { errorCode: 'INTERNAL', message: 'Internal error.' });
     }
@@ -138,7 +151,8 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       if (seg[3] === 'close') {
         const hash = requestHash({ route: 'POST /v1/shelters/{id}/close', shelterId, ...body });
         const tx = await store.closeShelterTx({ shelterId, idemKey, hash, reason: body.reason === undefined ? undefined : String(body.reason).slice(0, 2000), expectedVersion: body.expectedVersion, autoReroute: body.autoReroute !== false, actorId: auth.userId, actorRole: auth.role });
-        if (tx.outcome === 'ok') return json(200, { shelterId, status: 'CLOSED', summary: tx.summary, results: tx.results });
+        if (tx.outcome === 'ok') return json(200, { shelterId, status: tx.shelter?.status ?? 'CLOSED', summary: tx.summary, results: tx.results });
+        if (tx.outcome === 'sagaIncomplete') return json(409, { errorCode: 'SHELTER_SAGA_INCOMPLETE', message: 'Shelter is closed but the reroute saga did not finish; retry the close with a new Idempotency-Key or reroute the claims manually.', shelterId });
         if (tx.outcome === 'replay') return replayOf(tx.record);
         if (tx.outcome === 'mismatch') return mismatch();
         if (tx.outcome === 'notFound') throw new HttpError(404, 'SHELTER_NOT_FOUND', 'Shelter not found.');
@@ -155,6 +169,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       return conflict('SHELTER_NOT_CLOSED', 'Shelter is not closed.');
     } catch (e: any) {
       if (e instanceof HttpError) return json(e.status, errorBody(e));
+      if (e instanceof URIError) return json(400, { errorCode: 'INVALID_PATH', message: 'Malformed path parameter.' });
       console.error(JSON.stringify({ outcome: 'shelter_command_error', error: String(e), stack: e.stack }));
       return json(500, { errorCode: 'INTERNAL', message: 'Internal error.' });
     }
@@ -202,7 +217,8 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       if (limited) return json(limited.status, limited.body);
       if (seg[3] === 'replay') {
         const body = parseBody(event);
-        const r = await store.dlqReplay({ messageId: body.messageId, replayAll: !!body.replayAll, actorId: auth.userId, actorRole: auth.role });
+        if (body.replayAll !== undefined && typeof body.replayAll !== 'boolean') return json(400, { errorCode: 'VALIDATION', message: 'replayAll must be a boolean.' });
+        const r = await store.dlqReplay({ messageId: body.messageId, replayAll: body.replayAll === true, actorId: auth.userId, actorRole: auth.role });
         if (r.outcome === 'notFound') return json(404, { errorCode: 'DLQ_EMPTY', message: 'No matching DLQ message.' });
         return json(200, r);
       }
@@ -227,6 +243,8 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       return await hubBundleCommand(event, store, auth, seg);
     } catch (e: any) {
       if (e instanceof HttpError) return json(e.status, errorBody(e));
+      if (e instanceof URIError) return json(400, { errorCode: 'INVALID_PATH', message: 'Malformed path parameter.' });
+      if (e?.name === 'ValidationException') return json(400, { errorCode: 'VALIDATION', message: String(e.message).slice(0, 300) });
       console.error(JSON.stringify({ outcome: 'hub_command_error', error: String(e), stack: e.stack }));
       return json(500, { errorCode: 'INTERNAL', message: 'Internal error.' });
     }
@@ -317,7 +335,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
     }
 
     if (action === 'handoff' && seg[4] === 'initiate') {
-      const r = await store.handoffInitiate({ claimId, actorId: auth.userId, actorRole: auth.role });
+      const r = await store.handoffInitiate({ claimId, actorId: auth.userId, actorRole: auth.role, pinOwner: auth.role !== 'COORDINATOR' });
       if (r.outcome === 'ok') return json(200, { claimId, handoffCode: r.handoffCode, handoffExpiresAt: r.handoffExpiresAt });
       if (r.outcome === 'notFound') throw new HttpError(404, 'CLAIM_NOT_FOUND', 'Claim not found.');
       return conflict('CLAIM_NOT_PICKED_UP', 'Only PICKED_UP claims can be handed off.');
@@ -343,6 +361,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
       if (tx.outcome === 'ok') return json(200, { claimId, status: 'CLAIMED', extensionCount: tx.claim.extensionCount, leaseExpiresAt: tx.claim.leaseExpiresAt });
       if (tx.outcome === 'limitReached') return conflict('LEASE_EXTENSION_LIMIT_REACHED', 'Lease already extended once (MAX_EXTENSIONS = 1).');
       if (tx.outcome === 'expired') return conflict('LEASE_ALREADY_EXPIRED', 'Lease already expired; stock has been returned.');
+      if (tx.outcome === 'notClaimed' && tx.status === 'EXPIRED') return conflict('LEASE_ALREADY_EXPIRED', 'Lease already expired; stock has been returned.');
       if (tx.outcome === 'notClaimed') return conflict('CLAIM_NOT_CLAIMED', 'Only CLAIMED leases can be extended.', { currentStatus: tx.status });
       return mapTx(tx, null, {});
     }

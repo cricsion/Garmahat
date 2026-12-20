@@ -12,9 +12,8 @@ Parameters:
     Default: Canary10Percent5Minutes
     AllowedValues:
       - Canary10Percent5Minutes
-      - Canary10Percent30Seconds
       - AllAtOnce
-    Description: CodeDeploy traffic-shift type (30s/AllAtOnce for staging, 5 minutes for prod).
+    Description: CodeDeploy traffic-shift type (AllAtOnce for staging, 5 minutes for prod). CodeDeploy has no 30-second Lambda canary.
   Stage:
     Type: String
     Default: prod
@@ -82,6 +81,7 @@ Globals:
         ALLOW_DEMO_RESET: 'false'
         STAGE:
           Ref: Stage
+        CURSOR_SECRET: !Sub '${AWS::StackName}-${AWS::AccountId}-${AWS::Region}-cursor'
 Resources:
   UserPool:
     Type: AWS::Cognito::UserPool
@@ -393,6 +393,11 @@ Resources:
             Action:
             - states:DescribeExecution
             Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:garmahat-lease-watchdog-${Stage}:*'
+          - Sid: LifecycleRetryAlertPublish
+            Effect: Allow
+            Action:
+            - sns:Publish
+            Resource: !Ref CoordinatorAlerts
           - Sid: LifecycleDlqReplay
             Effect: Allow
             Action:
@@ -619,6 +624,11 @@ Resources:
                         }
                       ],
                       "Next": "PrepareNextWait"
+                    },
+                    {
+                      "Variable": "$.result.action",
+                      "StringEquals": "WAIT_AGAIN",
+                      "Next": "LeaseLoopExhausted"
                     }
                   ],
                   "Default": "Done"
@@ -631,6 +641,11 @@ Resources:
                     "loopCount.$": "$.result.loopCount"
                   },
                   "Next": "WaitUntilLeaseExpiry"
+                },
+                "LeaseLoopExhausted": {
+                  "Type": "Fail",
+                  "Error": "LeaseLoopExhausted",
+                  "Cause": "Watchdog loop cap reached while the claim was still CLAIMED"
                 },
                 "Done": {
                   "Type": "Succeed"
@@ -1008,6 +1023,7 @@ Resources:
       Environment:
         Variables:
           LEASE_WATCHDOG_ARN: !Ref LeaseWatchdogStateMachine
+          SNS_TOPIC_ARN: !Ref CoordinatorAlerts
           DLQ_URL:
             Ref: DeadLetterQueue
           ALLOW_DEMO_RESET:

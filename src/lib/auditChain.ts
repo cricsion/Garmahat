@@ -14,19 +14,37 @@ export interface AuditHashInput {
   createdAt: string;
 }
 
-export function computeAuditEventHash(input: AuditHashInput): string {
-  const canonical = [
-    input.prevHash,
-    input.pk,
-    String(input.seq),
-    input.eventType,
-    input.entityId,
-    input.actorId,
-    input.itemType ?? '',
-    String(input.deltaQty ?? 0),
-    input.createdAt,
+// v2 (length-prefixed) removes field-boundary ambiguity: 'a|b' can no longer
+// collide with entityId 'a', actorId 'b'.
+function canonicalV2(input: AuditHashInput): string {
+  const fields = [
+    input.prevHash, input.pk, String(input.seq), input.eventType, input.entityId,
+    input.actorId, input.itemType ?? '', String(input.deltaQty ?? 0), input.createdAt,
+  ];
+  return fields.map((f) => `${f.length}:${f}`).join('');
+}
+
+// v1 (legacy pipe join) kept so already-written events remain verifiable.
+function canonicalV1(input: AuditHashInput): string {
+  return [
+    input.prevHash, input.pk, String(input.seq), input.eventType, input.entityId,
+    input.actorId, input.itemType ?? '', String(input.deltaQty ?? 0), input.createdAt,
   ].join('|');
-  return createHash('sha256').update(canonical).digest('hex');
+}
+
+export const AUDIT_HASH_VERSION = 2;
+
+export function computeAuditEventHash(input: AuditHashInput): string {
+  return createHash('sha256').update(canonicalV2(input)).digest('hex');
+}
+
+export function computeAuditEventHashV1(input: AuditHashInput): string {
+  return createHash('sha256').update(canonicalV1(input)).digest('hex');
+}
+
+// Accept the current formula or the legacy one (old chains stay valid).
+export function matchesAuditHash(input: AuditHashInput, stored: string): boolean {
+  return stored === computeAuditEventHash(input) || stored === computeAuditEventHashV1(input);
 }
 
 // Step Functions TimestampPath truncates milliseconds: round the next wakeup

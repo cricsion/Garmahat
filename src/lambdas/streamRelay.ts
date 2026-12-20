@@ -55,7 +55,7 @@ export const handler = async (event: any) => {
         try {
           const { DynamoDBClient } = await import('@aws-sdk/client-dynamodb');
           const { DynamoDBDocumentClient, UpdateCommand } = await import('@aws-sdk/lib-dynamodb');
-          const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+          const ddb = DynamoDBDocumentClient.from(new DynamoDBClient(process.env.DYNAMODB_ENDPOINT ? { endpoint: process.env.DYNAMODB_ENDPOINT } : {}));
           await ddb.send(new UpdateCommand({
             TableName: process.env.TABLE_NAME,
             Key: { PK: `CLAIM#${plan.claimId}`, SK: 'META' },

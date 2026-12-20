@@ -1,7 +1,7 @@
 import { buildSeed } from '../lib/seedData.js';
 import { randomInt } from 'node:crypto';
 import { nowIso, newEventId, newUlid, encodeToken, decodeToken } from '../lib/domain.js';
-import { computeAuditEventHash, ceilToSecondIso } from '../lib/auditChain.js';
+import { computeAuditEventHash, matchesAuditHash, ceilToSecondIso } from '../lib/auditChain.js';
 
 const bkey = (h: string, b: string) => `${h}|${b}`;
 export const ITEM_TYPES = ['BLANKET', 'JACKET', 'THERMAL_KIT'];
@@ -23,6 +23,8 @@ export class LocalStore {
   hubs!: Map<string, any>; bundles!: Map<string, any>; shelters!: Map<string, any>;
   claims!: Map<string, any>; idem!: Map<string, any>; alerts!: any[]; auditLog!: any[];
   quotas!: Map<string, any>; config!: any; dlq!: any[]; transfers!: Map<string, any>; seedEpochId!: string;
+  chainHeads!: Map<string, { seq: number; hash: string }>;
+  hubPinAttempts!: Map<string, number>;
   constructor() { this.reset(); }
   reset() {
     const s = buildSeed();
@@ -35,6 +37,8 @@ export class LocalStore {
     this.auditLog = [];
     this.quotas = new Map();
     this.transfers = new Map();
+    this.chainHeads = new Map();
+    this.hubPinAttempts = new Map();
     this.seedEpochId = newUlid();
     this.config = { surgeMode: false, minUrgencyDuringSurge: 'HIGH', surgeReason: null, currentSeedEpochId: this.seedEpochId, version: 0, updatedAt: nowIso(), updatedBy: null };
     this.dlq = [];
@@ -91,6 +95,7 @@ export class LocalStore {
       timestamp: createdAt, createdAt, metadata,
       seq, prevHash, eventHash, chainExempt, seedEpochId: this.seedEpochId,
     };
+    if (!chainExempt && eventHash) this.chainHeads.set(pk, { seq: seq as number, hash: eventHash });
     this.auditLog.push(ev);
     return ev;
   }
@@ -110,14 +115,26 @@ export class LocalStore {
       .map((s) => ({ shelterId: s.shelterId, name: s.name, urgency: s.urgency, remainingDemand: demandOf(s, itemType).remainingDemand }));
   }
 
+  async updateIdem(idemKey: string, hash: string, statusCode: number, responseBody: any) {
+    this.#putIdem(idemKey, hash, statusCode, responseBody);
+  }
   async getIdem(key: string) { return this.idem.get(key) || null; }
   async getBundle(hubId: string, bundleId: string) { const b = this.bundles.get(bkey(hubId, bundleId)); return b ? { ...b } : null; }
   async listBundles(hubId: string, { status, itemType, limit = 20, token }: any = {}) {
-    let items = [...this.bundles.values()].filter((b) => b.hubId === hubId && (!status || b.status === status) && (!itemType || b.itemType === itemType));
-    items.sort((a, b) => a.bundleId.localeCompare(b.bundleId));
-    const off = token ? (() => { const k = decodeToken(token); if (!k || typeof k.offset !== 'number') throw new Error('BAD_NEXT_TOKEN'); return k.offset; })() : 0;
-    const page = items.slice(off, off + limit);
-    const next = off + limit < items.length ? encodeToken({ offset: off + limit }) : null;
+    const items = [...this.bundles.values()]
+      .filter((b) => b.hubId === hubId && (!status || b.status === status) && (!itemType || b.itemType === itemType))
+      .sort((a, b) => a.bundleId.localeCompare(b.bundleId));
+    let startIdx = 0;
+    if (token) {
+      const k = decodeToken(token);
+      if (!k || k.hubId !== hubId || typeof k.after !== 'string') throw new Error('BAD_NEXT_TOKEN');
+      // Cursor on the last returned bundleId: pages stay correct even when
+      // earlier items leave the filtered set between requests.
+      startIdx = items.findIndex((b) => b.bundleId > k.after);
+      if (startIdx === -1) startIdx = items.length;
+    }
+    const page = items.slice(startIdx, startIdx + limit);
+    const next = startIdx + limit < items.length ? encodeToken({ hubId, after: page[page.length - 1].bundleId }) : null;
     return { items: page.map((b) => ({ ...b })), nextToken: next };
   }
   async listBundlesAll() { return [...this.bundles.values()].map((b) => ({ ...b })); }
@@ -152,7 +169,7 @@ export class LocalStore {
     // One documented 409 precedence shared with DynamoStore:
     // idem -> shelterClosed -> quota -> surge -> demand -> bundle.
     if (s.status === 'CLOSED') return { outcome: 'shelterClosed' };
-    const qu = this.#quota(claim.volunteerId);
+    const qu = this.quotas.get(claim.volunteerId) || { userId: claim.volunteerId, activeClaimCount: 0, activeQtyHeld: 0, deliveredCount: 0, expiredCount: 0, cancelledCount: 0, handoffCount: 0, updatedAt: null };
     if (qu.activeClaimCount >= 2 || qu.activeQtyHeld + requestedQty > 25) {
       return { outcome: 'quotaExceeded', currentActiveClaims: qu.activeClaimCount, currentActiveQty: qu.activeQtyHeld };
     }
@@ -171,7 +188,8 @@ export class LocalStore {
     b.status = b.availableQty > 0 ? 'AVAILABLE' : 'DEPLETED';
     d.inTransit += requestedQty; d.remainingDemand -= requestedQty;
     s.demands[itemType] = d; s.version = (s.version || 0) + 1; s.updatedAt = nowIso(); syncLegacy(s);
-    qu.activeClaimCount += 1; qu.activeQtyHeld += requestedQty; qu.updatedAt = nowIso();
+    const qrow = this.#quota(claim.volunteerId);
+    qrow.activeClaimCount += 1; qrow.activeQtyHeld += requestedQty; qrow.updatedAt = nowIso();
     this.claims.set(claim.claimId, { ...claim, itemType, deliveredQty: 0, remainderQty: 0, parentClaimId: null, rerouteCount: 0 });
     this.#putIdem(idemKey, hash, 200, responseBody);
     this.audit(`CLAIM#${claim.claimId}`, 'CLAIM_LOCKED', claim.volunteerId, { qty: requestedQty }, { actorRole: claim.actorRole ?? null, itemType, deltaQty: requestedQty });
@@ -187,12 +205,14 @@ export class LocalStore {
     if (c.status === 'DELIVERED') return { outcome: 'terminal' };
     if (c.status === 'PARTIALLY_DELIVERED') return { outcome: 'terminal' };
     if (c.status !== 'CLAIMED') return { outcome: 'alreadyPickedUp' };
-    if ((c.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
+    const pinKey = `${c.hubId}#${c.volunteerId}`;
     const hub = this.hubs.get(c.hubId);
     if (!hub || String(pin) !== String(hub.pickupPin)) {
-      c.pickupAttempts = (c.pickupAttempts || 0) + 1;
-      return { outcome: c.pickupAttempts >= 10 ? 'pinLocked' : 'pinMismatch' };
+      const n = (this.hubPinAttempts.get(pinKey) || 0) + 1;
+      this.hubPinAttempts.set(pinKey, n);
+      return { outcome: n >= 10 ? 'pinLocked' : 'pinMismatch' };
     }
+    this.hubPinAttempts.delete(pinKey);
     c.status = 'PICKED_UP'; c.pickedUpAt = responseBody.pickedUpAt; c.updatedAt = nowIso();
     this.#putIdem(idemKey, hash, 200, responseBody);
     this.audit(`CLAIM#${claimId}`, 'PICKED_UP', actorId, {}, { actorRole, itemType: c.itemType || 'BLANKET' });
@@ -315,6 +335,7 @@ export class LocalStore {
   async updateShelterTx(id: string, { itemType = 'BLANKET', needed, urgency, expectedVersion, actorId, actorRole }: any) {
     const s = this.shelters.get(id);
     if (!s) return { outcome: 'notFound' };
+    if (s.status === 'CLOSED') return { outcome: 'shelterClosed' };
     if (expectedVersion !== undefined && expectedVersion !== null && s.version !== expectedVersion) {
       return { outcome: 'versionConflict', currentVersion: s.version };
     }
@@ -365,9 +386,15 @@ export class LocalStore {
 
   async listAudit({ limit = 25, token }: any = {}) {
     const rev = [...this.auditLog].reverse();
-    const off = token ? (() => { const k = decodeToken(token); if (!k || typeof k.offset !== 'number') throw new Error('BAD_NEXT_TOKEN'); return k.offset; })() : 0;
-    const items = rev.slice(off, off + limit);
-    const next = off + limit < rev.length ? encodeToken({ offset: off + limit }) : null;
+    let start = 0;
+    if (token) {
+      const k = decodeToken(token);
+      if (!k || typeof k.after !== 'string') throw new Error('BAD_NEXT_TOKEN');
+      const idx = rev.findIndex((e) => e.eventId === k.after);
+      start = idx === -1 ? rev.length : idx + 1;
+    }
+    const items = rev.slice(start, start + limit);
+    const next = start + limit < rev.length ? encodeToken({ after: items[items.length - 1].eventId }) : null;
     return { items, nextToken: next };
   }
 
@@ -379,7 +406,7 @@ export class LocalStore {
     const c = this.claims.get(claimId);
     if (!c) return { outcome: 'notFound' };
     if (c.status !== 'CLAIMED') return { outcome: 'notClaimed', status: c.status };
-    if (c.leaseExpiresAt <= nowIso()) return { outcome: 'expired' };
+    if (!c.leaseExpiresAt || c.leaseExpiresAt <= nowIso()) return { outcome: 'expired' };
     if ((c.extensionCount || 0) >= 1) return { outcome: 'limitReached' };
     const secs = c.demoMode ? Number(process.env.DEMO_EXTENSION_SECONDS || 15) : 900;
     c.leaseExpiresAt = new Date(Date.parse(c.leaseExpiresAt) + secs * 1000).toISOString();
@@ -406,7 +433,7 @@ export class LocalStore {
       // Internal rollback retries are bounded here and do NOT consume the
       // Step Functions loopCount budget; if still contended, wait again.
       if (attempt < 3) return this.checkAndRollback({ claimId, loopCount, attempt: attempt + 1 });
-      return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(new Date(Date.now() + 1000).toISOString()), loopCount };
+      return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(new Date(Date.now() + 1000).toISOString()), loopCount: loopCount + 1 };
     }
     return { action: 'DONE', checkAt: null, loopCount };
   }
@@ -432,10 +459,11 @@ export class LocalStore {
   }
 
   // — peer-to-peer mid-route custody transfer.
-  async handoffInitiate({ claimId, actorId, actorRole }: any) {
+  async handoffInitiate({ claimId, actorId, actorRole, pinOwner = true }: any) {
     const c = this.claims.get(claimId);
     if (!c) return { outcome: 'notFound' };
     if (c.status !== 'PICKED_UP') return { outcome: 'notPickedUp' };
+    if (pinOwner && c.volunteerId !== actorId) return { outcome: 'notOwner' };
     const code = String(randomInt(100000, 1000000));
     c.handoffCode = code;
     c.handoffAttempts = 0;
@@ -496,12 +524,20 @@ export class LocalStore {
       if (claimId) {
         const r = await this.rollbackClaim(claimId);
         result = r.outcome;
+        if (r.outcome === 'leaseStillActive') {
+          // The in-process lease timer is still the recovery mechanism: keep it.
+          results.push({ messageId: m.messageId, claimId, result: 'lease_active_message_kept', deleted: false });
+          continue;
+        }
+      } else {
+        results.push({ messageId: m.messageId, claimId, result: 'unparseable_message_kept', deleted: false });
+        continue;
       }
       this.dlq = this.dlq.filter((x) => x.messageId !== m.messageId);
       this.audit(`SYSTEM#${m.messageId}`, 'DLQ_MESSAGE_REPLAYED', actorId, { messageId: m.messageId, claimId, result }, { actorRole, entityId: m.messageId });
-      results.push({ messageId: m.messageId, claimId, result });
+      results.push({ messageId: m.messageId, claimId, result, deleted: true });
     }
-    return { outcome: 'ok', replayed: results.length, results };
+    return { outcome: 'ok', replayed: results.filter((r) => r.deleted).length, results };
   }
 
 
@@ -531,12 +567,13 @@ export class LocalStore {
     if (!src || src.totalQty < tr.qty) return { outcome: 'insufficientTotal' };
     let tgt = tr.targetBundleId === 'NEW' ? null : this.bundles.get(bkey(tr.targetHubId, tr.targetBundleId));
     if (tr.status !== 'IN_TRANSIT') return { outcome: 'notInTransit', status: tr.status };
+    if (!tgt && tr.targetBundleId !== 'NEW') return { outcome: 'targetMissing' };
     if (tgt && (tgt.itemType || 'BLANKET') !== tr.itemType) return { outcome: 'targetMismatch' };
     src.totalQty -= tr.qty; src.version += 1; src.updatedAt = nowIso();
     if (!tgt) {
       tgt = { hubId: tr.targetHubId, bundleId: tr.targetBundleId === 'NEW' ? `BND-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1e6).toString(36).toUpperCase()}` : tr.targetBundleId, itemType: tr.itemType, sizeMix: null, totalQty: 0, availableQty: 0, version: 0, status: 'AVAILABLE', updatedAt: nowIso() };
       this.bundles.set(bkey(tgt.hubId, tgt.bundleId), tgt);
-    }
+    } else tgt.version += 1;
     tgt.totalQty += tr.qty; tgt.availableQty += tr.qty; tgt.version += 1; tgt.status = 'AVAILABLE'; tgt.updatedAt = nowIso();
     tr.status = 'COMPLETED'; tr.completedAt = nowIso(); tr.targetBundleId = tgt.bundleId;
     this.#putIdem(idemKey, hash, 200, responseBody);
@@ -563,7 +600,11 @@ export class LocalStore {
   // — evacuation/closure saga.
   async closeShelterTx({ shelterId, idemKey, hash, reason, expectedVersion, autoReroute, actorId, actorRole }: any) {
     const prior = this.#idemLookup(idemKey, hash);
-    if (prior) return prior;
+    if (prior) {
+      // Bare "CLOSED" replay would claim a saga result we never produced.
+      if (prior.outcome === 'replay' && !prior.record.responseBody?.summary) return { outcome: 'sagaIncomplete', record: prior.record };
+      return prior;
+    }
     const s = this.shelters.get(shelterId);
     if (!s) return { outcome: 'notFound' };
     if (expectedVersion !== undefined && expectedVersion !== null && s.version !== expectedVersion) return { outcome: 'versionConflict', currentVersion: s.version };
@@ -577,30 +618,45 @@ export class LocalStore {
     this.audit(`SYSTEM#${shelterId}`, 'SHELTER_CLOSED_EMERGENCY', actorId, { reason: reason || '' }, { actorRole, entityId: shelterId });
     const results: any[] = [];
     const active = [...this.claims.values()].filter((c) => c.shelterId === shelterId && ['CLAIMED', 'PICKED_UP'].includes(c.status));
-    if (autoReroute) {
-      for (const c of active) {
-        const itemType = c.itemType || 'BLANKET';
-        const cand = [...this.shelters.values()]
-          .filter((x) => x.status !== 'CLOSED' && x.shelterId !== shelterId && demandOf(x, itemType).remainingDemand >= c.qty)
-          .filter((x) => !this.config.surgeMode || ['HIGH', 'CRITICAL'].includes(x.urgency))
-          .sort((a, b) => (URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]) || (demandOf(b, itemType).remainingDemand - demandOf(a, itemType).remainingDemand));
-        const target = cand[0];
-        if (target) {
-          const od = demandOf(s, itemType); od.inTransit -= c.qty; s.demands[itemType] = od;
-          const td = demandOf(target, itemType); td.inTransit += c.qty; td.remainingDemand -= c.qty; target.demands[itemType] = td; target.version = (target.version || 0) + 1; target.updatedAt = nowIso(); syncLegacy(target);
-          const from = c.shelterId; c.shelterId = target.shelterId; c.rerouteCount = (c.rerouteCount || 0) + 1; c.updatedAt = nowIso();
-          this.audit(`CLAIM#${c.claimId}`, 'MID_ROUTE_REROUTE', actorId, { fromShelterId: from, toShelterId: target.shelterId, qty: c.qty, saga: 'SHELTER_CLOSED' }, { actorRole, itemType });
-          results.push({ claimId: c.claimId, outcome: 'REROUTED', targetShelterId: target.shelterId });
-        } else {
-          c.manualActionRequired = true; c.manualActionReason = 'SHELTER_CLOSED_NO_CAPACITY'; c.updatedAt = nowIso();
-          results.push({ claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason: 'SHELTER_CLOSED_NO_CAPACITY' });
+    try {
+      if (autoReroute) {
+        for (const c of active) {
+          const itemType = c.itemType || 'BLANKET';
+          const cand = [...this.shelters.values()]
+            .filter((x) => x.status !== 'CLOSED' && x.shelterId !== shelterId && demandOf(x, itemType).remainingDemand >= c.qty)
+            .filter((x) => !this.config.surgeMode || ['HIGH', 'CRITICAL'].includes(x.urgency))
+            .sort((a, b) => (URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]) || (demandOf(b, itemType).remainingDemand - demandOf(a, itemType).remainingDemand));
+          const target = cand[0];
+          if (target) {
+            const od = demandOf(s, itemType); od.inTransit -= c.qty; s.demands[itemType] = od; s.version = (s.version || 0) + 1;
+            const td = demandOf(target, itemType); td.inTransit += c.qty; td.remainingDemand -= c.qty; target.demands[itemType] = td; target.version = (target.version || 0) + 1; target.updatedAt = nowIso(); syncLegacy(target);
+            const from = c.shelterId; c.shelterId = target.shelterId; c.rerouteCount = (c.rerouteCount || 0) + 1; c.manualActionRequired = false; c.manualActionReason = null; c.updatedAt = nowIso();
+            this.audit(`CLAIM#${c.claimId}`, 'MID_ROUTE_REROUTE', actorId, { fromShelterId: from, toShelterId: target.shelterId, qty: c.qty, saga: 'SHELTER_CLOSED' }, { actorRole, itemType });
+            results.push({ claimId: c.claimId, outcome: 'REROUTED', targetShelterId: target.shelterId });
+          } else {
+            c.manualActionRequired = true; c.manualActionReason = 'SHELTER_CLOSED_NO_CAPACITY'; c.updatedAt = nowIso();
+            results.push({ claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason: 'SHELTER_CLOSED_NO_CAPACITY' });
+          }
+        }
+      } else {
+        for (const c of active) {
+          c.manualActionRequired = true; c.manualActionReason = 'SHELTER_CLOSED_AUTOREROUTE_DISABLED'; c.updatedAt = nowIso();
+          results.push({ claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason: 'SHELTER_CLOSED_AUTOREROUTE_DISABLED' });
         }
       }
+    } catch (e: any) {
+      for (const c of active) {
+        if (results.some((r) => r.claimId === c.claimId)) continue;
+        c.manualActionRequired = true; c.manualActionReason = 'SHELTER_CLOSED_REROUTE_FAILED'; c.updatedAt = nowIso();
+        results.push({ claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason: 'SHELTER_CLOSED_REROUTE_FAILED' });
+      }
+      console.error(JSON.stringify({ outcome: 'saga_phase2_error', shelterId, error: String(e) }));
     }
     syncLegacy(s);
-    return { outcome: 'ok', shelter: { ...s, demands: JSON.parse(JSON.stringify(s.demands)) },
-      summary: { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length },
-      results };
+    const shelterOut = { ...s, demands: JSON.parse(JSON.stringify(s.demands)) };
+    const summary = { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length };
+    this.#putIdem(idemKey, hash, 200, { shelterId, status: shelterOut.status, summary, results });
+    return { outcome: 'ok', shelter: shelterOut, summary, results };
   }
   async reopenShelterTx({ shelterId, idemKey, hash, expectedVersion, actorId, actorRole }: any) {
     const prior = this.#idemLookup(idemKey, hash);
@@ -625,11 +681,17 @@ export class LocalStore {
   // — verification, time travel, tamper demo.
   async verifyAudit({ entityKey }: any = {}) {
     const chained = this.auditLog.filter((e) => !e.chainExempt);
-    const pks: string[] = entityKey ? [entityKey] : [...new Set(chained.slice(-100).reverse().map((e) => e.entityKey))].slice(0, 20);
+    const pks: string[] = entityKey ? [entityKey] : [...new Set([...this.chainHeads.keys(), ...chained.map((e) => e.entityKey)])];
     const tamperedEvents: any[] = [];
     let eventsChecked = 0;
     for (const pk of pks) {
-      const chain = chained.filter((e) => e.entityKey === pk).sort((a, b) => a.seq - b.seq);
+      const chain = chained.filter((e) => e.entityKey === pk && typeof e.seq === 'number' && typeof e.eventHash === 'string').sort((a, b) => a.seq - b.seq);
+      if (chain.length && chain[0].seq !== 1) tamperedEvents.push({ pk, sk: `EVENT#${chain[0].eventId}`, seq: chain[0].seq, reason: 'MISSING_PREFIX_EVENT' });
+      const head = this.chainHeads.get(pk);
+      const tail = chain[chain.length - 1];
+      if (head && !tail) tamperedEvents.push({ pk, seq: head.seq, reason: 'MISSING_CHAIN_EVENTS' });
+      else if (!head && tail) tamperedEvents.push({ pk, sk: `EVENT#${tail.eventId}`, seq: tail.seq, reason: 'MISSING_HEAD' });
+      else if (head && tail && (head.seq !== tail.seq || head.hash !== tail.eventHash)) tamperedEvents.push({ pk, sk: `EVENT#${tail.eventId}`, seq: tail.seq, reason: 'HEAD_MISMATCH', storedHash: tail.eventHash, headSeq: head.seq });
       for (let i = 0; i < chain.length; i++) {
         const e = chain[i]; eventsChecked++;
         const prev = i > 0 ? chain[i - 1] : null;
@@ -637,7 +699,9 @@ export class LocalStore {
         if (prev && e.prevHash !== prev.eventHash) tamperedEvents.push({ pk, sk: `EVENT#${e.eventId}`, seq: e.seq, reason: 'PREV_HASH_MISMATCH' });
         if (!prev && e.seq === 1 && e.prevHash !== 'GENESIS') tamperedEvents.push({ pk, sk: `EVENT#${e.eventId}`, seq: e.seq, reason: 'MISSING_GENESIS' });
         const recomputedHash = computeAuditEventHash({ prevHash: e.prevHash, pk: e.entityKey, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt });
-        if (recomputedHash !== e.eventHash) tamperedEvents.push({ pk, sk: `EVENT#${e.eventId}`, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+        if (!matchesAuditHash({ prevHash: e.prevHash, pk: e.entityKey, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt }, e.eventHash)) {
+          tamperedEvents.push({ pk, sk: `EVENT#${e.eventId}`, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+        }
       }
     }
     return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, tamperedEvents, verifiedAt: nowIso() };
@@ -709,11 +773,19 @@ export class LocalStore {
       totals.transferInTransitQty += r.transferInTransitQty; totals.deliveredQty += r.deliveredQty;
     }
     // v3 custody invariant: volunteer-held totals must equal live claim custody.
+    let shelterDemandDrift = 0;
+    for (const s of this.shelters.values()) {
+      if (s.status === 'CLOSED') continue;
+      for (const it of ITEM_TYPES) {
+        const d = demandOf(s, it);
+        shelterDemandDrift += Math.abs((d.remainingDemand || 0) - ((d.needed || 0) - (d.inTransit || 0) - (d.delivered || 0)));
+      }
+    }
     let activeQtyHeld = 0;
     for (const q of this.quotas.values()) activeQtyHeld += q.activeQtyHeld;
     const custodyClaimQty = totals.inTransitQty + totals.remainderHeldQty;
     const custodyDrift = activeQtyHeld - custodyClaimQty;
-    return { balanced: totalDrift === 0 && custodyDrift === 0, totalDrift, stockDrift: totalDrift, custodyDrift, checkedAt: nowIso(), totals, byItemType };
+    return { balanced: totalDrift === 0 && custodyDrift === 0 && shelterDemandDrift === 0, totalDrift, stockDrift: totalDrift, custodyDrift, shelterDemandDrift, checkedAt: nowIso(), totals, byItemType };
   }
 
   async getSnapshotData() {

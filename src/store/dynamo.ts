@@ -2,7 +2,7 @@ import { TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
 import { buildSeed } from '../lib/seedData.js';
 import { nowIso, newEventId, newUlid, encodeToken, decodeToken } from '../lib/domain.js';
-import { computeAuditEventHash, ceilToSecondIso } from '../lib/auditChain.js';
+import { computeAuditEventHash, matchesAuditHash, ceilToSecondIso } from '../lib/auditChain.js';
 
 // DynamoDB single-table implementation (+ ). Loaded only when
 // TABLE_NAME is set (AWS Lambda / SAM or DynamoDB Local).
@@ -168,6 +168,24 @@ export class DynamoStore {
     if (!again) return null;
     return again.requestHash !== hash ? { outcome: 'mismatch', record: again } : { outcome: 'replay', record: again };
   }
+  // The status written by a dispatch is derived from a pre-read; another
+  // writer may have changed stock since. Reconcile it conditionally.
+  async _reconcileBundleStatus(hubId: string, bundleId: string) {
+    try {
+      const fresh = await this.getBundle(hubId, bundleId);
+      if (!fresh) return;
+      const st = fresh.availableQty > 0 ? 'AVAILABLE' : 'DEPLETED';
+      if (fresh.status === st) return;
+      const { UpdateCommand } = await this._lib();
+      await this._send(new UpdateCommand({
+        TableName: TABLE(), Key: { PK: `HUB#${hubId}`, SK: `BUNDLE#${bundleId}` },
+        UpdateExpression: 'SET #s = :st, GSI1PK = :g',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':st': st, ':g': `STATUS#${st}`, ':v': fresh.version },
+        ConditionExpression: '#v = :v'.replace('#v', 'version'),
+      }));
+    } catch { /* best effort: the next stock mutation reconciles it */ }
+  }
   async _chainedAudit(entityKey: string, eventType: string, actorId: string, metadata: any = {}, extra: any = {}) {
     const ev: any = makeAudit(entityKey, eventType, actorId, metadata, extra);
     ev.seedEpochId = await this._epoch();
@@ -176,6 +194,10 @@ export class DynamoStore {
     return chainEvent(ev, entityKey, head.seq, head.prevHash);
   }
 
+  async updateIdem(idemKey: string, hash: string, statusCode: number, responseBody: any) {
+    const { PutCommand } = await this._lib();
+    await this._send(new PutCommand({ TableName: TABLE(), Item: idemItem(idemKey, hash, statusCode, responseBody) }));
+  }
   async getIdem(key: string) {
     const { GetCommand } = await this._lib();
     const r = await this._send(new GetCommand({ TableName: TABLE(), Key: { PK: `IDEM#${key}`, SK: 'META' }, ConsistentRead: true }));
@@ -201,7 +223,10 @@ export class DynamoStore {
       for (const it of r.Items || []) {
         const b = fromBundle(it);
         if ((!status || b.status === status) && (!itemType || b.itemType === itemType)) items.push(b);
-        if (items.length === limit) return { items, nextToken: encodeToken({ PK: it.PK, SK: it.SK }) };
+        if (items.length === limit) {
+          const more = (r.Items || []).indexOf(it) < (r.Items || []).length - 1 || !!r.LastEvaluatedKey;
+          return { items, nextToken: more ? encodeToken({ PK: it.PK, SK: it.SK }) : null };
+        }
       }
       if (!r.LastEvaluatedKey) return { items, nextToken: null };
       startKey = r.LastEvaluatedKey;
@@ -272,7 +297,7 @@ export class DynamoStore {
             UpdateExpression: 'SET surgeMode = :s, minUrgencyDuringSurge = :h, surgeReason = :r, updatedAt = :t, updatedBy = :a ADD #v :one',
             ExpressionAttributeNames: { '#v': 'version' },
             ExpressionAttributeValues: { ':s': !!surgeMode, ':h': 'HIGH', ':r': surgeReason ?? null, ':t': nowIso(), ':a': actorId, ':one': 1, ':exp': expectedVersion ?? (await this.getConfig()).version },
-            ConditionExpression: 'attribute_not_exists(#v) OR #v = :exp',
+            ConditionExpression: expectedVersion === undefined ? 'attribute_not_exists(#v) OR #v = :exp' : 'attribute_exists(#v) AND #v = :exp',
           } },
           { Put: { TableName: TABLE(), Item: auditItem('SYSTEM#CONFIG', ev) } },
           headGuard(ev),
@@ -289,8 +314,8 @@ export class DynamoStore {
   }
   async listVolunteerQuotas() {
     const { ScanCommand } = await this._lib();
-    const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :p AND begins_with(PK, :v)', ExpressionAttributeValues: { ':p': 'PROFILE', ':v': 'VOLUNTEER#' } }));
-    return (r.Items || []).map((i: any) => ({
+    const rows = await this._collect((k) => this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :p AND begins_with(PK, :v)', ExpressionAttributeValues: { ':p': 'PROFILE', ':v': 'VOLUNTEER#' }, ConsistentRead: true, ExclusiveStartKey: k })));
+    return rows.map((i: any) => ({
       userId: String(i.PK).replace('VOLUNTEER#', ''), activeClaimCount: i.activeClaimCount || 0, activeQtyHeld: i.activeQtyHeld || 0,
       deliveredCount: i.deliveredCount || 0, expiredCount: i.expiredCount || 0, cancelledCount: i.cancelledCount || 0, handoffCount: i.handoffCount || 0,
       reliabilityScore: Math.max(0, Math.min(100, 100 + 5 * (i.deliveredCount || 0) - 20 * (i.expiredCount || 0))),
@@ -421,17 +446,26 @@ export class DynamoStore {
     if (claim.status === 'EXPIRED') return { outcome: 'expired' };
     if (claim.status === 'DELIVERED' || claim.status === 'PARTIALLY_DELIVERED') return { outcome: 'terminal' };
     if (claim.status !== 'CLAIMED') return { outcome: 'alreadyPickedUp' };
-    if ((claim.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
+    // The hub PIN is a shared secret: bound attempts per (hub, volunteer), not
+    // per claim, or cancel + re-claim resets the lockout.
+    const pinKey = { PK: `HUBPIN#${claim.hubId}#${claim.volunteerId}`, SK: 'META' };
     const hub = await this.getHub(claim.hubId);
     if (!hub || String(pin) !== String(hub.pickupPin)) {
+      const { UpdateCommand } = await this._lib();
       try {
-        const { UpdateCommand } = await this._lib();
-        const r2 = await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-          UpdateExpression: 'ADD pickupAttempts :one', ExpressionAttributeValues: { ':one': 1 }, ReturnValues: 'UPDATED_NEW' }));
-        if ((r2.Attributes?.pickupAttempts || 0) >= 10) return { outcome: 'pinLocked' };
-      } catch { /* best effort */ }
-      return { outcome: 'pinMismatch' };
+        await this._send(new UpdateCommand({ TableName: TABLE(), Key: pinKey,
+          UpdateExpression: 'ADD attempts :one', ConditionExpression: 'attribute_not_exists(attempts) OR attempts < :cap',
+          ExpressionAttributeValues: { ':one': 1, ':cap': 10 } }));
+        return { outcome: 'pinMismatch' };
+      } catch (e: any) {
+        if (e?.name === 'ConditionalCheckFailedException') return { outcome: 'pinLocked' };
+        throw e;
+      }
     }
+    try {
+      const { DeleteCommand } = await this._lib();
+      await this._send(new DeleteCommand({ TableName: TABLE(), Key: pinKey }));
+    } catch { /* counter cleanup is best effort */ }
     const ev = await this._chainedAudit(`CLAIM#${claimId}`, 'PICKED_UP', actorId, {}, { actorRole, itemType: claim.itemType || 'BLANKET' });
     try {
       await this._send(TW({
@@ -449,9 +483,10 @@ export class DynamoStore {
     } catch (e: any) {
       if (isCancelled(e) || e?.name === 'TransactionConflictException') {
         if (isCancelled(e)) { const rep = await this._idemAfterCancel(idemKey, hash); if (rep) return rep; }
-        // Distinguish a real duplicate from a lost chain-guard/contention race.
+        // Distinguish a real duplicate from a lost chain-guard/expiry race.
         const fresh = await this.getClaim(claimId);
         if (fresh?.status === 'CLAIMED') return { outcome: 'contention' };
+        if (fresh?.status === 'EXPIRED') return { outcome: 'expired' };
         return { outcome: 'alreadyPickedUp' };
       }
       throw e;
@@ -517,8 +552,10 @@ export class DynamoStore {
     if (!claim) return { outcome: 'notFound' };
     if (!['CLAIMED', 'PICKED_UP'].includes(claim.status)) return { outcome: 'notReroutable' };
     if (claim.shelterId === targetShelterId) return { outcome: 'sameShelter' };
+    const useClosed = fromClosed && claim.shelterId === closedShelterId;
     const target = await this.getShelter(targetShelterId);
     if (!target) return { outcome: 'notFound', what: 'targetShelter' };
+    if (target.status === 'CLOSED') return { outcome: 'targetClosed' };
     const itemType = claim.itemType || 'BLANKET';
     if (demandOf(target, itemType).remainingDemand < claim.qty) {
       return { outcome: 'demandExceeded', currentRemainingDemand: demandOf(target, itemType).remainingDemand };
@@ -529,18 +566,19 @@ export class DynamoStore {
       await this._send(TW({
         TransactItems: [
           { Update: { TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-            UpdateExpression: 'SET shelterId = :new, GSI2PK = :g, updatedAt = :t ADD rerouteCount :one',
+            UpdateExpression: 'SET shelterId = :new, GSI2PK = :g, updatedAt = :t ADD rerouteCount :one REMOVE manualActionRequired, manualActionReason',
             ExpressionAttributeValues: { ':new': targetShelterId, ':g': `SHELTER#${targetShelterId}`, ':t': nowIso(), ':one': 1, ':old': claim.shelterId, ':c1': 'CLAIMED', ':c2': 'PICKED_UP', ...(pinOwner ? { ':caller': actorId } : {}) },
             ConditionExpression: pinOwner ? '#s IN (:c1, :c2) AND shelterId = :old AND volunteerId = :caller' : '#s IN (:c1, :c2) AND shelterId = :old',
             ExpressionAttributeNames: { '#s': 'status' } } },
           { Update: { TableName: TABLE(), Key: { PK: `SHELTER#${claim.shelterId}`, SK: 'META' },
-            UpdateExpression: fromClosed && claim.shelterId === closedShelterId
+            UpdateExpression: useClosed
               ? 'SET updatedAt = :t ADD demands.#it.inTransit :negQty, #v :one'
               : 'SET updatedAt = :t ADD demands.#it.inTransit :negQty, demands.#it.remainingDemand :qty, #v :one',
-            ExpressionAttributeNames: { '#it': itemType, '#v': 'version' },
-            ExpressionAttributeValues: fromClosed
-              ? { ':negQty': -claim.qty, ':one': 1, ':t': nowIso() }
-              : { ':negQty': -claim.qty, ':qty': claim.qty, ':one': 1, ':t': nowIso() } } },
+            ExpressionAttributeNames: useClosed ? { '#it': itemType, '#v': 'version', '#st': 'status' } : { '#it': itemType, '#v': 'version' },
+            ExpressionAttributeValues: useClosed
+              ? { ':negQty': -claim.qty, ':one': 1, ':t': nowIso(), ':closed': 'CLOSED' }
+              : { ':negQty': -claim.qty, ':qty': claim.qty, ':one': 1, ':t': nowIso() },
+            ...(useClosed ? { ConditionExpression: '#st = :closed' } : {}) } },
           { Update: { TableName: TABLE(), Key: { PK: `SHELTER#${targetShelterId}`, SK: 'META' },
             UpdateExpression: 'SET updatedAt = :t ADD demands.#it.inTransit :qty, demands.#it.remainingDemand :negQty, #v :one',
             ExpressionAttributeValues: { ':negQty': -claim.qty, ':qty': claim.qty, ':one': 1, ':t': nowIso(), ':req': claim.qty, ':closed': 'CLOSED' },
@@ -560,6 +598,7 @@ export class DynamoStore {
           if (ts?.status === 'CLOSED') return { outcome: 'targetClosed' };
           return { outcome: 'demandExceeded', currentRemainingDemand: demandOf(ts, itemType).remainingDemand };
         }
+        if (reasonCode(e, 1) === 'ConditionalCheckFailed' && closedShelterId) return { outcome: 'sourceReopened' };
         return { outcome: 'notReroutable' };
       }
       if (e?.name === 'TransactionConflictException') return { outcome: 'contention' };
@@ -576,6 +615,7 @@ export class DynamoStore {
     if (claim.status !== 'PARTIALLY_DELIVERED' || !(claim.remainderQty > 0)) return { outcome: 'notReroutable' };
     const target = await this.getShelter(targetShelterId);
     if (!target) return { outcome: 'notFound', what: 'targetShelter' };
+    if (target.status === 'CLOSED') return { outcome: 'targetClosed' };
     const itemType = claim.itemType || 'BLANKET';
     const rem = claim.remainderQty;
     if (demandOf(target, itemType).remainingDemand < rem) return { outcome: 'demandExceeded', currentRemainingDemand: demandOf(target, itemType).remainingDemand };
@@ -601,6 +641,8 @@ export class DynamoStore {
       }));
     } catch (e: any) {
       if (isCancelled(e)) {
+        const rep = await this._idemAfterCancel(idemKey, hash);
+        if (rep) return rep;
         if (reasonCode(e, 2) === 'ConditionalCheckFailed') {
           const ts = await this.getShelter(targetShelterId);
           if (ts?.status === 'CLOSED') return { outcome: 'targetClosed' };
@@ -622,7 +664,20 @@ export class DynamoStore {
     if (claim.status !== 'PARTIALLY_DELIVERED' || !(claim.remainderQty > 0)) return { outcome: 'notReroutable' };
     if (!isCoordinator) {
       const hub = await this.getHub(claim.hubId);
-      if (!hub || String(pin) !== String(hub.pickupPin)) return { outcome: 'pinMismatch' };
+      const pinKey = { PK: `HUBPIN#${claim.hubId}#${claim.volunteerId}`, SK: 'META' };
+      if (!hub || String(pin) !== String(hub.pickupPin)) {
+        const { UpdateCommand } = await this._lib();
+        try {
+          await this._send(new UpdateCommand({ TableName: TABLE(), Key: pinKey,
+            UpdateExpression: 'ADD attempts :one', ConditionExpression: 'attribute_not_exists(attempts) OR attempts < :cap',
+            ExpressionAttributeValues: { ':one': 1, ':cap': 10 } }));
+          return { outcome: 'pinMismatch' };
+        } catch (e: any) {
+          if (e?.name === 'ConditionalCheckFailedException') return { outcome: 'pinLocked' };
+          throw e;
+        }
+      }
+      try { const { DeleteCommand } = await this._lib(); await this._send(new DeleteCommand({ TableName: TABLE(), Key: pinKey })); } catch { /* best effort */ }
     }
     const rem = claim.remainderQty;
     const itemType = claim.itemType || 'BLANKET';
@@ -648,7 +703,7 @@ export class DynamoStore {
         ],
       }));
     } catch (e: any) {
-      if (isCancelled(e)) return { outcome: 'notReroutable' };
+      if (isCancelled(e)) { const rep = await this._idemAfterCancel(idemKey, hash); if (rep) return rep; return { outcome: 'notReroutable' }; }
       if (e?.name === 'TransactionConflictException') return { outcome: 'contention' };
       throw e;
     }
@@ -864,7 +919,7 @@ export class DynamoStore {
     return { outcome: 'ok', claim: { ...claim, status: 'CANCELLED' }, responseBody };
   }
 
-  async handoffInitiate({ claimId, actorId, actorRole }: any) {
+  async handoffInitiate({ claimId, actorId, actorRole, pinOwner = true }: any) {
     const claim = await this.getClaim(claimId);
     if (!claim) return { outcome: 'notFound' };
     const code = String((await import('node:crypto')).randomInt(100000, 1000000));
@@ -876,8 +931,8 @@ export class DynamoStore {
           { Update: {
             TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
             UpdateExpression: 'SET handoffCode = :c, handoffExpiresAt = :e, handoffAttempts = :z, updatedAt = :t',
-            ExpressionAttributeValues: { ':c': code, ':e': handoffExpiresAt, ':z': 0, ':t': nowIso(), ':p': 'PICKED_UP', ':actor': actorId },
-            ConditionExpression: '#s = :p AND volunteerId = :actor', ExpressionAttributeNames: { '#s': 'status' },
+            ExpressionAttributeValues: { ':c': code, ':e': handoffExpiresAt, ':z': 0, ':t': nowIso(), ':p': 'PICKED_UP', ...(pinOwner ? { ':actor': actorId } : {}) },
+            ConditionExpression: pinOwner ? '#s = :p AND volunteerId = :actor' : '#s = :p', ExpressionAttributeNames: { '#s': 'status' },
           } },
           { Put: { TableName: TABLE(), Item: auditItem(`CLAIM#${claimId}`, ev) } },
           headGuard(ev),
@@ -895,7 +950,10 @@ export class DynamoStore {
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
     const claim = await this.getClaim(claimId);
     if (!claim) return { outcome: 'notFound' };
-    if (claim.volunteerId === toVolunteerId) return { outcome: 'selfHandoff' };
+    if (claim.volunteerId === toVolunteerId) {
+      const rep = await this._idemAfterCancel(idemKey, hash);
+      return rep || { outcome: 'selfHandoff' };
+    }
     if (claim.status !== 'PICKED_UP' || !claim.handoffCode || claim.handoffCode !== String(code) || Date.parse(claim.handoffExpiresAt) <= Date.now()) {
       try {
         const { UpdateCommand } = await this._lib();
@@ -936,16 +994,21 @@ export class DynamoStore {
         ],
       }));
     } catch (e: any) {
-      if (isCancelled(e)) {
+      if (isCancelled(e) || e?.name === 'TransactionConflictException') {
+        if (isCancelled(e)) { const rep = await this._idemAfterCancel(idemKey, hash); if (rep) return rep; }
         if (reasonCode(e, 2) === 'ConditionalCheckFailed') {
           const q = await this.getQuota(toVolunteerId);
           return { outcome: 'quotaExceeded', currentActiveClaims: q.activeClaimCount, currentActiveQty: q.activeQtyHeld };
+        }
+        const fresh = await this.getClaim(claimId);
+        if (fresh?.status === 'PICKED_UP' && fresh.handoffCode === String(code) && Date.parse(fresh.handoffExpiresAt) > Date.now()) {
+          return { outcome: 'contention' };
         }
         return { outcome: 'invalidCode' };
       }
       throw e;
     }
-    return { outcome: 'ok', claim: { ...claim, volunteerId: toVolunteerId }, responseBody };
+    return { outcome: 'ok', claim: { ...claim, volunteerId: toVolunteerId, handoffCount: (claim.handoffCount || 0) + 1 }, responseBody };
   }
 
   // ---- DLQ (SQS in AWS via DLQ_URL; in-memory fallback otherwise) ----------
@@ -998,23 +1061,56 @@ export class DynamoStore {
       } catch { /* try the next candidate */ }
     }
     // Deterministic name: a second re-arm attempt is idempotent (AlreadyExists).
-    const started = await sfn.send(new StartExecutionCommand({
-      stateMachineArn: smArn,
-      name: `${claim.claimId}-rearm`,
-      input: JSON.stringify({ claimId: claim.claimId, checkAt: ceilToSecondIso(claim.leaseExpiresAt), loopCount: 0 }),
-    }));
+    let started: any;
+    try {
+      started = await sfn.send(new StartExecutionCommand({
+        stateMachineArn: smArn,
+        name: `${claim.claimId}-rearm-${Math.floor(Date.now() / 1000)}`,
+        input: JSON.stringify({ claimId: claim.claimId, checkAt: ceilToSecondIso(claim.leaseExpiresAt), loopCount: 0 }),
+      }));
+    } catch (e: any) {
+      if (e?.name === 'ExecutionAlreadyExists') {
+        // A closed re-arm execution with this name: keep the message rather
+        // than pretending the timer is armed.
+        return 'timerRearmAmbiguous';
+      }
+      throw e;
+    }
     // Persist the new execution ARN so a later pickup/cancel stops THIS one.
     try {
       const { UpdateCommand } = await this._lib();
       await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: `CLAIM#${claim.claimId}`, SK: 'META' },
         UpdateExpression: 'SET sfnExecutionArn = :a', ExpressionAttributeValues: { ':a': started.executionArn } }));
-    } catch (e: any) { console.error(JSON.stringify({ outcome: 'rearm_arn_persist_failed', claimId: claim.claimId, error: String(e) })); }
+    } catch (e: any) {
+      console.error(JSON.stringify({ outcome: 'rearm_arn_persist_failed', claimId: claim.claimId, error: String(e) }));
+      return 'timerRearmUnpersisted'; // keep the message: the new execution is untracked
+    }
     return 'timerRearmed';
   }
   // One DLQ message: re-arm a live lease timer, roll back a dead claim, or
   // keep the message when neither is safe (never silently drop a timer).
-  async _resolveDlqMessage(claimId: string | null) {
+  async _resolveDlqMessage(claimId: string | null, body?: any) {
     if (!claimId) return { result: 'unparseable', deletable: false };
+    // A failed SNS alert is the reason the message exists: retry the publish
+    // before deleting, otherwise the page is lost forever.
+    let parsed: any = body;
+    if (typeof body === 'string') { try { parsed = JSON.parse(body); } catch { parsed = null; } }
+    if (parsed?.reason === 'SNS_PUBLISH_FAILED' && parsed?.claimId) {
+      try {
+        const topic = process.env.SNS_TOPIC_ARN;
+        if (!topic) return { result: 'alertRepublishUnavailable', deletable: false };
+        const { SNSClient, PublishCommand } = await import('@aws-sdk/client-sns');
+        await new SNSClient({}).send(new PublishCommand({
+          TopicArn: topic,
+          Subject: `Garmahat lease expired: ${parsed.claimId}`,
+          Message: `Lease expired for claim ${parsed.claimId}; stock was returned. (Alert retried from the DLQ.)`,
+        }));
+        return { result: 'alertRepublished', deletable: true };
+      } catch (e: any) {
+        console.error(JSON.stringify({ outcome: 'alert_republish_failed', claimId: parsed.claimId, error: String(e) }));
+        return { result: 'alertRepublishFailed', deletable: false };
+      }
+    }
     const claim = await this.getClaim(claimId);
     if (claim && claim.status === 'CLAIMED' && claim.leaseExpiresAt > nowIso()) {
       const rearmed = await this.reenqueueLease(claim);
@@ -1024,6 +1120,7 @@ export class DynamoStore {
     return { result: r.outcome, deletable: ['rolledBack', 'noop', 'notFound'].includes(r.outcome) };
   }
   async dlqReplay({ messageId, replayAll, actorId, actorRole }: any) {
+    if (!replayAll && !messageId) return { outcome: 'notFound', replayed: 0, results: [], reason: 'messageId or replayAll is required' };
     const parseClaimId = (body: any): string | null => {
       try {
         const b = typeof body === 'string' ? JSON.parse(body) : body;
@@ -1038,7 +1135,7 @@ export class DynamoStore {
       if (!targets.length) return { outcome: 'notFound', replayed: 0 };
       for (const m of targets) {
         const claimId = parseClaimId(m.body);
-        const { result, deletable } = await this._resolveDlqMessage(claimId);
+        const { result, deletable } = await this._resolveDlqMessage(claimId, m.Body);
         if (!deletable) { results.push({ messageId: m.messageId, claimId, result, deleted: false }); continue; }
         this.dlqFallback = this.dlqFallback.filter((x) => x.messageId !== m.messageId);
         await this._replayAudit(m.messageId, claimId, result, actorId, actorRole);
@@ -1056,8 +1153,12 @@ export class DynamoStore {
         continue;
       }
       const claimId = parseClaimId(m.Body);
-      const { result, deletable } = await this._resolveDlqMessage(claimId);
-      if (!deletable) { results.push({ messageId: m.MessageId, claimId, result, deleted: false }); continue; }
+      const { result, deletable } = await this._resolveDlqMessage(claimId, m.Body);
+      if (!deletable) {
+        await sqs.send(new ChangeMessageVisibilityCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle, VisibilityTimeout: 0 })).catch(() => null);
+        results.push({ messageId: m.MessageId, claimId, result, deleted: false });
+        continue;
+      }
       await sqs.send(new DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: m.ReceiptHandle }));
       await this._replayAudit(m.MessageId as string, claimId, result, actorId, actorRole);
       results.push({ messageId: m.MessageId, claimId, result, deleted: true });
@@ -1073,7 +1174,7 @@ export class DynamoStore {
     const claim = await this.getClaim(claimId);
     if (!claim) return { outcome: 'notFound' };
     if (claim.status !== 'CLAIMED') return { outcome: 'notClaimed', status: claim.status };
-    if (claim.leaseExpiresAt <= nowIso()) return { outcome: 'expired' };
+    if (!claim.leaseExpiresAt || claim.leaseExpiresAt <= nowIso()) return { outcome: 'expired' };
     if ((claim.extensionCount || 0) >= 1) return { outcome: 'limitReached' };
     const secs = claim.demoMode ? Number(process.env.DEMO_EXTENSION_SECONDS || 15) : 900;
     const newExp = new Date(Date.parse(claim.leaseExpiresAt) + secs * 1000).toISOString();
@@ -1125,7 +1226,7 @@ export class DynamoStore {
       // Internal rollback retries are bounded here and do NOT consume the
       // Step Functions loopCount budget; if still contended, wait again.
       if (attempt < 3) return this.checkAndRollback({ claimId, loopCount, attempt: attempt + 1 });
-      return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(new Date(Date.now() + 1000).toISOString()), loopCount };
+      return { action: 'WAIT_AGAIN', checkAt: ceilToSecondIso(new Date(Date.now() + 1000).toISOString()), loopCount: loopCount + 1 };
     }
     return { action: 'DONE', checkAt: null, loopCount };
   }
@@ -1145,8 +1246,8 @@ export class DynamoStore {
             UpdateExpression: 'SET updatedAt = :t, #st = :st, GSI1PK = :g ADD availableQty :negQty, #v :one',
             ExpressionAttributeNames: { '#v': 'version', '#st': 'status' },
             ExpressionAttributeValues: { ':t': nowIso(), ':negQty': -transfer.qty, ':one': 1, ':qty': transfer.qty, ':it': transfer.itemType,
-              ':st': b.availableQty - transfer.qty > 0 ? 'AVAILABLE' : 'DEPLETED', ':g': `STATUS#${b.availableQty - transfer.qty > 0 ? 'AVAILABLE' : 'DEPLETED'}`, ':expVer': b.version },
-            ConditionExpression: 'availableQty >= :qty AND itemType = :it AND #v = :expVer' } },
+              ':st': b.availableQty - transfer.qty > 0 ? 'AVAILABLE' : 'DEPLETED', ':g': `STATUS#${b.availableQty - transfer.qty > 0 ? 'AVAILABLE' : 'DEPLETED'}` },
+            ConditionExpression: 'availableQty >= :qty AND itemType = :it' } },
           { Put: { TableName: TABLE(), Item: transferItem(stored), ConditionExpression: 'attribute_not_exists(PK)' } },
           { Put: { TableName: TABLE(), Item: idemItem(idemKey, hash, 200, responseBody), ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)' } },
           { Put: { TableName: TABLE(), Item: auditItem(`TRANSFER#${transfer.transferId}`, ev) } },
@@ -1155,6 +1256,8 @@ export class DynamoStore {
       }));
     } catch (e: any) {
       if (isCancelled(e)) {
+        const rep = await this._idemAfterCancel(idemKey, hash);
+        if (rep) return rep;
         if (reasonCode(e, 0) === 'ConditionalCheckFailed') {
           const fresh = await this.getBundle(transfer.sourceHubId, transfer.sourceBundleId);
           return fresh && fresh.availableQty >= transfer.qty && (fresh.itemType || 'BLANKET') === transfer.itemType
@@ -1165,6 +1268,7 @@ export class DynamoStore {
       if (e?.name === 'TransactionConflictException') return { outcome: 'contention' };
       throw e;
     }
+    await this._reconcileBundleStatus(transfer.sourceHubId, transfer.sourceBundleId);
     return { outcome: 'created', transfer: stored };
   }
   async receiveTransferTx({ transferId, idemKey, hash, actorId, actorRole, responseBody }: any) {
@@ -1174,6 +1278,7 @@ export class DynamoStore {
     if (!tr) return { outcome: 'notFound' };
     if (tr.status !== 'IN_TRANSIT') return { outcome: 'notInTransit', status: tr.status };
     const target = tr.targetBundleId === 'NEW' ? null : await this.getBundle(tr.targetHubId, tr.targetBundleId);
+    if (!target && tr.targetBundleId !== 'NEW') return { outcome: 'targetMissing' };
     if (target && (target.itemType || 'BLANKET') !== tr.itemType) return { outcome: 'targetMismatch' };
     const ev = await this._chainedAudit(`TRANSFER#${transferId}`, 'TRANSFER_RECEIVED', actorId, { qty: tr.qty }, { actorRole, itemType: tr.itemType, entityId: transferId, deltaQty: tr.qty });
     const targetBundleId = target ? tr.targetBundleId : `BND-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1e6).toString(36).toUpperCase()}`;
@@ -1273,7 +1378,13 @@ export class DynamoStore {
   //
   async closeShelterTx({ shelterId, idemKey, hash, reason, expectedVersion, autoReroute, actorId, actorRole }: any) {
     const prior = await this.getIdem(idemKey);
-    if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
+    if (prior) {
+      if (prior.requestHash !== hash) return { outcome: 'mismatch', record: prior };
+      // Phase 1 may have committed while the reroute saga never finished: a
+      // bare "CLOSED" replay would claim success it cannot prove.
+      if (!prior.responseBody?.summary) return { outcome: 'sagaIncomplete', record: prior };
+      return { outcome: 'replay', record: prior };
+    }
     const s = await this.getShelter(shelterId);
     if (!s) return { outcome: 'notFound' };
     if (expectedVersion !== undefined && expectedVersion !== null && s.version !== expectedVersion) return { outcome: 'versionConflict', currentVersion: s.version };
@@ -1297,6 +1408,7 @@ export class DynamoStore {
       }));
     } catch (e: any) {
       if (isCancelled(e) || e?.name === 'TransactionConflictException') {
+        if (isCancelled(e)) { const rep = await this._idemAfterCancel(idemKey, hash); if (rep) return rep; }
         const fresh = await this.getShelter(shelterId);
         if (fresh?.status === 'CLOSED') return { outcome: 'alreadyClosed' };
         return { outcome: 'versionConflict', currentVersion: fresh?.version };
@@ -1304,43 +1416,92 @@ export class DynamoStore {
       throw e;
     }
     const results: any[] = [];
-    const active = (await this.listClaims({ shelterId })).filter((c: any) => ['CLAIMED', 'PICKED_UP'].includes(c.status));
-    const markManual = async (claimId: string, reason: string) => {
+    // Strongly consistent active set: GSI2 is fast but eventually consistent,
+    // so union it with a consistent base-table scan filtered by shelterId.
+    const activeMap = new Map<string, any>();
+    for (const c of await this.listClaims({ shelterId })) activeMap.set(c.claimId, c);
+    {
+      const { ScanCommand } = await this._lib();
+      let sk: any = undefined;
+      do {
+        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'entityType = :t AND shelterId = :sid AND (#s = :c1 OR #s = :c2)',
+          ExpressionAttributeValues: { ':t': 'Claim', ':sid': shelterId, ':c1': 'CLAIMED', ':c2': 'PICKED_UP' },
+          ExpressionAttributeNames: { '#s': 'status' }, ConsistentRead: true, ExclusiveStartKey: sk }));
+        for (const i of r.Items || []) activeMap.set(i.claimId, strip(i));
+        sk = r.LastEvaluatedKey;
+      } while (sk);
+    }
+    const active = [...activeMap.values()];
+    const markManual = async (claimId: string, reason: string): Promise<boolean> => {
       const { UpdateCommand } = await this._lib();
-      try {
-        await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-          UpdateExpression: 'SET manualActionRequired = :m, manualActionReason = :r, updatedAt = :t',
-          ExpressionAttributeValues: { ':m': true, ':r': reason, ':t': nowIso(), ':c1': 'CLAIMED', ':c2': 'PICKED_UP' },
-          ConditionExpression: '#status IN (:c1, :c2)', ExpressionAttributeNames: { '#status': 'status' } }));
-      } catch { /* claim already resolved */ }
-    };
-    if (autoReroute) {
-      const surge = !!(await this.getConfig()).surgeMode;
-      for (const c of active) {
-        const itemType = c.itemType || 'BLANKET';
-        const cand = (await this.listShelters())
-          .filter((x: any) => x.status !== 'CLOSED' && x.shelterId !== shelterId && demandOf(x, itemType).remainingDemand >= c.qty)
-          .filter((x: any) => !surge || ['HIGH', 'CRITICAL'].includes(x.urgency))
-          .sort((a: any, b: any) => (URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]) || (demandOf(b, itemType).remainingDemand - demandOf(a, itemType).remainingDemand));
-        let done = false;
-        for (const target of cand) { // try every candidate, not just the first
-          let rr: any = await this.rerouteTx({ claimId: c.claimId, targetShelterId: target.shelterId, idemKey: newEventId(), hash: `saga-${c.claimId}-${target.shelterId}`, actorId, actorRole, responseBody: { claimId: c.claimId, shelterId: target.shelterId }, fromClosed: true, closedShelterId: shelterId });
-          if (rr.outcome === 'contention') { // transient: one retry before giving up on this target
-            rr = await this.rerouteTx({ claimId: c.claimId, targetShelterId: target.shelterId, idemKey: newEventId(), hash: `saga-${c.claimId}-${target.shelterId}-r`, actorId, actorRole, responseBody: { claimId: c.claimId, shelterId: target.shelterId }, fromClosed: true, closedShelterId: shelterId });
-          }
-          if (rr.outcome === 'ok') { results.push({ claimId: c.claimId, outcome: 'REROUTED', targetShelterId: target.shelterId }); done = true; break; }
-        }
-        if (!done) {
-          const reason = cand.length ? 'SHELTER_CLOSED_REROUTE_FAILED' : 'SHELTER_CLOSED_NO_CAPACITY';
-          await markManual(c.claimId, reason);
-          results.push({ claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
+            UpdateExpression: 'SET manualActionRequired = :m, manualActionReason = :r, updatedAt = :t',
+            ExpressionAttributeValues: { ':m': true, ':r': reason, ':t': nowIso(), ':c1': 'CLAIMED', ':c2': 'PICKED_UP' },
+            ConditionExpression: '#status IN (:c1, :c2)', ExpressionAttributeNames: { '#status': 'status' } }));
+          return true;
+        } catch (e: any) {
+          if (e?.name === 'ConditionalCheckFailedException') return false; // already resolved
+          await new Promise((res) => setTimeout(res, 40 * 2 ** attempt + Math.random() * 40));
         }
       }
+      return false;
+    };
+    try {
+      if (autoReroute) {
+        const surge = !!(await this.getConfig()).surgeMode;
+        for (const c of active) {
+          const itemType = c.itemType || 'BLANKET';
+          const cand = (await this.listShelters())
+            .filter((x: any) => x.status !== 'CLOSED' && x.shelterId !== shelterId && demandOf(x, itemType).remainingDemand >= c.qty)
+            .filter((x: any) => !surge || ['HIGH', 'CRITICAL'].includes(x.urgency))
+            .sort((a: any, b: any) => (URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]) || (demandOf(b, itemType).remainingDemand - demandOf(a, itemType).remainingDemand));
+          let done = false;
+          for (const target of cand) { // try every candidate, not just the first
+            const srcClosed = (await this.getShelter(shelterId))?.status === 'CLOSED';
+            let rr: any = await this.rerouteTx({ claimId: c.claimId, targetShelterId: target.shelterId, idemKey: newEventId(), hash: `saga-${c.claimId}-${target.shelterId}`, actorId, actorRole, responseBody: { claimId: c.claimId, shelterId: target.shelterId }, fromClosed: srcClosed, closedShelterId: shelterId });
+            if (rr.outcome === 'sourceReopened') {
+              // Shelter was reopened mid-saga: normal reroute semantics restore demand.
+              rr = await this.rerouteTx({ claimId: c.claimId, targetShelterId: target.shelterId, idemKey: newEventId(), hash: `saga-${c.claimId}-${target.shelterId}-open`, actorId, actorRole, responseBody: { claimId: c.claimId, shelterId: target.shelterId }, fromClosed: false });
+            }
+            if (rr.outcome === 'contention') { // transient: one retry before giving up on this target
+              rr = await this.rerouteTx({ claimId: c.claimId, targetShelterId: target.shelterId, idemKey: newEventId(), hash: `saga-${c.claimId}-${target.shelterId}-r`, actorId, actorRole, responseBody: { claimId: c.claimId, shelterId: target.shelterId }, fromClosed: false });
+            }
+            if (rr.outcome === 'ok') { results.push({ claimId: c.claimId, outcome: 'REROUTED', targetShelterId: target.shelterId }); done = true; break; }
+          }
+          if (!done) {
+            const reason = cand.length ? 'SHELTER_CLOSED_REROUTE_FAILED' : 'SHELTER_CLOSED_NO_CAPACITY';
+            const flagged = await markManual(c.claimId, reason);
+            results.push(flagged
+              ? { claimId: c.claimId, outcome: 'NEEDS_MANUAL_ACTION', reason }
+              : { claimId: c.claimId, outcome: 'MANUAL_FLAG_WRITE_FAILED', reason });
+          }
+        }
+      } else {
+        for (const c of active) {
+          const flagged = await markManual(c.claimId, 'SHELTER_CLOSED_AUTOREROUTE_DISABLED');
+          results.push({ claimId: c.claimId, outcome: flagged ? 'NEEDS_MANUAL_ACTION' : 'MANUAL_FLAG_WRITE_FAILED', reason: 'SHELTER_CLOSED_AUTOREROUTE_DISABLED' });
+        }
+      }
+    } catch (e: any) {
+      // Phase-2 failure must not strand claims silently.
+      for (const c of active) {
+        if (results.some((r) => r.claimId === c.claimId)) continue;
+        const flagged = await markManual(c.claimId, 'SHELTER_CLOSED_REROUTE_FAILED');
+        results.push({ claimId: c.claimId, outcome: flagged ? 'NEEDS_MANUAL_ACTION' : 'MANUAL_FLAG_WRITE_FAILED', reason: 'SHELTER_CLOSED_REROUTE_FAILED' });
+      }
+      console.error(JSON.stringify({ outcome: 'saga_phase2_error', shelterId, error: String(e) }));
     }
     const closed = await this.getShelter(shelterId);
-    return { outcome: 'ok', shelter: closed,
-      summary: { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length },
-      results };
+    const summary = { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length };
+    // Persist the truthful final report on the idempotency record so a replay
+    // returns it (and never claims success for an unfinished saga).
+    try {
+      const { PutCommand } = await this._lib();
+      await this._send(new PutCommand({ TableName: TABLE(), Item: idemItem(idemKey, hash, 200, { shelterId, status: closed?.status || 'CLOSED', summary, results }) }));
+    } catch { /* report persistence is best effort */ }
+    return { outcome: 'ok', shelter: closed, summary, results };
   }
   async reopenShelterTx({ shelterId, idemKey, hash, expectedVersion, actorId, actorRole }: any) {
     const prior = await this.getIdem(idemKey);
@@ -1386,9 +1547,10 @@ export class DynamoStore {
   async verifyAudit({ entityKey }: any = {}) {
     const recent = await this.listAudit({ limit: 100 });
     let allPks: string[] = [];
+    let legacyNoHeads = false;
     if (!entityKey) {
-      // Drive verification from every aggregate's HEAD item (bounded by the
-      // number of aggregates), not just the latest 100 events.
+      // Union of every aggregate's HEAD and the recent events: a deleted HEAD
+      // (or a whole deleted chain) must still be visited and reported.
       const { ScanCommand } = await this._lib();
       const heads: any[] = [];
       let hk: any = undefined;
@@ -1396,8 +1558,18 @@ export class DynamoStore {
         const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :h', ExpressionAttributeValues: { ':h': 'AUDIT#HEAD' }, ProjectionExpression: 'PK', ExclusiveStartKey: hk }));
         heads.push(...(r.Items || [])); hk = r.LastEvaluatedKey;
       } while (hk);
-      allPks = heads.map((h: any) => h.PK);
-      if (!allPks.length) allPks = [...new Set(recent.items.filter((e: any) => !e.chainExempt).map((e: any) => e.entityKey).filter(Boolean))].slice(0, 20) as string[];
+      // Discover chains from BOTH the HEAD anchors and the events themselves:
+      // a deleted HEAD must not hide an entire chain.
+      const eventPks: string[] = [];
+      let ek: any = undefined;
+      do {
+        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'begins_with(SK, :ev)', ExpressionAttributeValues: { ':ev': 'EVENT#' }, ProjectionExpression: 'PK', ExclusiveStartKey: ek }));
+        eventPks.push(...(r.Items || []).map((i: any) => i.PK)); ek = r.LastEvaluatedKey;
+      } while (ek);
+      allPks = [...new Set([...heads.map((h: any) => h.PK), ...eventPks])];
+      // legacyNoHeads no longer suppresses MISSING_HEAD: a legacy event has no
+      // numeric seq/eventHash and is filtered out of `chain` anyway.
+      legacyNoHeads = false;
     }
     const pks: string[] = entityKey ? [entityKey] : allPks;
     const tamperedEvents: any[] = [];
@@ -1416,7 +1588,10 @@ export class DynamoStore {
       const { GetCommand } = await this._lib();
       const head = (await this._send(new GetCommand({ TableName: TABLE(), Key: { PK: pk, SK: 'AUDIT#HEAD' }, ConsistentRead: true }))).Item;
       const tail = chain[chain.length - 1];
-      if (!head && tail) {
+      if (head && !tail) {
+        tamperedEvents.push({ pk, sk: 'AUDIT#HEAD', seq: head.seq, reason: 'MISSING_CHAIN_EVENTS' });
+      } else if (!head && tail && !legacyNoHeads) {
+        // A legacy table with no HEAD items at all is unverifiable, not tampered.
         tamperedEvents.push({ pk, sk: tail.SK, seq: tail.seq, reason: 'MISSING_HEAD' });
       } else if (head && tail && (head.seq !== tail.seq || head.hash !== tail.eventHash)) {
         tamperedEvents.push({ pk, sk: tail.SK, seq: tail.seq, reason: 'HEAD_MISMATCH', storedHash: tail.eventHash, headSeq: head.seq });
@@ -1428,10 +1603,12 @@ export class DynamoStore {
         if (prev && e.prevHash !== prev.eventHash) tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'PREV_HASH_MISMATCH' });
         if (!prev && e.seq === 1 && e.prevHash !== 'GENESIS') tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'MISSING_GENESIS' });
         const recomputedHash = computeAuditEventHash({ prevHash: e.prevHash, pk: e.entityKey || pk, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt });
-        if (recomputedHash !== e.eventHash) tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+        if (!matchesAuditHash({ prevHash: e.prevHash, pk: e.entityKey || pk, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt }, e.eventHash)) {
+          tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+        }
       }
     }
-    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, tamperedEvents, verifiedAt: nowIso() };
+    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, tamperedEvents, legacyNoHeads, verifiedAt: nowIso() };
   }
   async getTimeline({ limit = 250 }: any = {}) {
     const epoch = await this._epoch();
@@ -1447,12 +1624,15 @@ export class DynamoStore {
         ExpressionAttributeValues: { ':pk': 'AUDIT#GLOBAL' }, ScanIndexForward: false,
         ExclusiveStartKey: startKey,
       }));
+      let currentInPage = 0;
       for (const e of r.Items || []) {
-        if (e.seedEpochId === epoch) evs.push(e);
-        else reachedOlderEpoch = true;
+        if (e.seedEpochId === epoch) { evs.push(e); currentInPage++; }
       }
       startKey = r.LastEvaluatedKey;
-    } while (startKey && !reachedOlderEpoch);
+      // Stop only after a page with no current-epoch events: an interleaved
+      // older-epoch event must not truncate the fold.
+      if (currentInPage === 0) break;
+    } while (startKey);
     evs.reverse(); // chronological for the fold
     const totals: any = { totalQty: 0, availableQty: 0, inTransitQty: 0, remainderHeldQty: 0, transferInTransitQty: 0, deliveredQty: 0 };
     const frames: any[] = [];
@@ -1484,14 +1664,20 @@ export class DynamoStore {
     if ((r.Items || []).length < 2) {
       for (const [et, mk] of [['TAMPER_DEMO_BASELINE', 'baseline'], ['TAMPER_DEMO_EVENT', 'second']] as const) {
         const ev = await this._chainedAudit('SYSTEM#TAMPER-DEMO', et, 'demo', { kind: mk }, { entityId: 'TAMPER-DEMO', deltaQty: 0 });
-        await this._send(TW({ TransactItems: [
-          { Put: { TableName: TABLE(), Item: auditItem('SYSTEM#TAMPER-DEMO', ev) } },
-          headGuard(ev),
-        ] }));
+        try {
+          await this._send(TW({ TransactItems: [
+            { Put: { TableName: TABLE(), Item: auditItem('SYSTEM#TAMPER-DEMO', ev) } },
+            headGuard(ev),
+          ] }));
+        } catch (e: any) {
+          if (isCancelled(e) || e?.name === 'TransactionConflictException') return { tampered: false, pk: 'SYSTEM#TAMPER-DEMO', reason: 'concurrent tamper demo, retry' };
+          throw e;
+        }
       }
       r = await this._send(new QueryCommand({ TableName: TABLE(), KeyConditionExpression: 'PK = :pk AND begins_with(SK, :ev)', ExpressionAttributeValues: { ':pk': 'SYSTEM#TAMPER-DEMO', ':ev': 'EVENT#' } }));
     }
     const second = (r.Items || []).sort((a: any, b: any) => a.seq - b.seq)[1];
+    if (!second) return { tampered: false, pk: 'SYSTEM#TAMPER-DEMO', seq: null, reason: 'chain not ready' };
     // Deliberately mutate the payload WITHOUT recomputing eventHash.
     await this._send(new UpdateCommand({ TableName: TABLE(), Key: { PK: 'SYSTEM#TAMPER-DEMO', SK: second.SK },
       UpdateExpression: 'SET deltaQty = :d', ExpressionAttributeValues: { ':d': (second.deltaQty || 0) + 5 } }));
@@ -1551,10 +1737,18 @@ export class DynamoStore {
       totals.inTransitQty += r.inTransitQty; totals.remainderHeldQty += r.remainderHeldQty;
       totals.transferInTransitQty += r.transferInTransitQty; totals.deliveredQty += r.deliveredQty;
     }
+    let shelterDemandDrift = 0;
+    for (const s of byEntity.Shelter) {
+      if (s.status === 'CLOSED') continue;
+      for (const it of ITEM_TYPES) {
+        const d = demandOf(s, it);
+        shelterDemandDrift += Math.abs((d.remainingDemand || 0) - ((d.needed || 0) - (d.inTransit || 0) - (d.delivered || 0)));
+      }
+    }
     let activeQtyHeld = 0;
     for (const i of byEntity.VolunteerQuota) activeQtyHeld += i.activeQtyHeld || 0;
     const custodyDrift = activeQtyHeld - (totals.inTransitQty + totals.remainderHeldQty);
-    return { balanced: totalDrift === 0 && custodyDrift === 0, totalDrift, stockDrift: totalDrift, custodyDrift, checkedAt: nowIso(), totals, byItemType };
+    return { balanced: totalDrift === 0 && custodyDrift === 0 && shelterDemandDrift === 0, totalDrift, stockDrift: totalDrift, custodyDrift, shelterDemandDrift, checkedAt: nowIso(), totals, byItemType };
   }
 
   async getSnapshotData() {

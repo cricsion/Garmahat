@@ -80,7 +80,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
       if (auth.role !== 'COORDINATOR' && claim.volunteerId !== auth.userId) throw new HttpError(403, 'FORBIDDEN', 'Not your claim.');
       const itemType = claim.itemType || 'BLANKET';
       const items = (await store.listShelters())
-        .filter((s: any) => s.shelterId !== claim.shelterId && demandOf(s, itemType).remainingDemand >= claim.qty)
+        .filter((s: any) => s.shelterId !== claim.shelterId && s.status !== 'CLOSED' && demandOf(s, itemType).remainingDemand >= claim.qty)
         .sort((a: any, b: any) => (URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]) || (demandOf(b, itemType).remainingDemand - demandOf(a, itemType).remainingDemand))
         .map((s: any) => ({ shelterId: s.shelterId, name: s.name, urgency: s.urgency, remainingDemand: demandOf(s, itemType).remainingDemand }));
       return json(200, { items });
@@ -134,6 +134,7 @@ export async function queryHandler(event: any, ctx: any = {}) {
         if (!(b.availableQty > 0)) continue;
         const itemType = b.itemType || 'BLANKET';
         for (const s of shelterList) {
+          if (s.status === 'CLOSED') continue;
           if (surge && ['LOW', 'MEDIUM'].includes(s.urgency)) continue;
           const d = demandOf(s, itemType);
           if (!(d.remainingDemand > 0)) continue;
@@ -164,7 +165,13 @@ export async function queryHandler(event: any, ctx: any = {}) {
     }
     if (method === 'GET' && seg[1] === 'ops' && seg[2] === 'metrics') {
       if (auth.role !== 'COORDINATOR') throw new HttpError(403, 'FORBIDDEN', 'COORDINATOR role required.');
-      const { items } = await store.listAudit({ limit: 100 });
+      const items: any[] = [];
+      let auditToken: string | undefined;
+      do {
+        const page = await store.listAudit({ limit: 50, token: auditToken });
+        items.push(...page.items);
+        auditToken = page.nextToken || undefined;
+      } while (auditToken && items.length < 100);
       const latencies = items.map((e: any) => e.latencyMs).filter((x: any) => typeof x === 'number').sort((a: number, b: number) => a - b);
       const pct = (p: number) => latencies.length ? latencies[Math.min(latencies.length - 1, Math.max(0, Math.ceil(p * latencies.length) - 1))] : null;
       const count = (t2: string) => items.filter((e: any) => e.eventType === t2).length;
