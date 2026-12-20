@@ -117,6 +117,8 @@ jobs:
           set +e
           API_URL=http://localhost:3001 BEARER_TOKEN=demo-volunteer npm run test:race
           race_status=$?
+          # The 12-scenario chaos suite gates the build too (same server).
+          API_URL=http://localhost:3001 npm run test:chaos || race_status=$?
           set -e
           if [ "$race_status" -ne 0 ]; then
             echo "Race test failed with exit code $race_status" >&2
@@ -185,7 +187,7 @@ jobs:
         if: steps.creds.outputs.available == '1'
         # Explicit flags (non-interactive): samconfig.toml `default` is prod,
         # so staging overrides stack/prefix/Stage here instead.
-        run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true CanaryType=Canary10Percent30Seconds" --region ap-southeast-2 --no-confirm-changeset
+        run: sam deploy --stack-name garmahat-staging --resolve-s3 --s3-prefix garmahat-staging --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Stage=staging TableName=GarmahatCore-staging EnableWebsite=false EnableReservedConcurrency=false AllowDemoReset=true AllowDemoAuth=true CanaryType=AllAtOnce" --region ap-southeast-2 --no-confirm-changeset
 
       - name: Capture staging stack outputs
         if: steps.creds.outputs.available == '1'
