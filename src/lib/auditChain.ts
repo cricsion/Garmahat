@@ -14,14 +14,15 @@ export interface AuditHashInput {
   createdAt: string;
 }
 
-// v2 (length-prefixed) removes field-boundary ambiguity: 'a|b' can no longer
+// Hash v2 (length-prefixed) removes field-boundary ambiguity: 'a|b' can no longer
 // collide with entityId 'a', actorId 'b'.
 function canonicalV2(input: AuditHashInput): string {
   const fields = [
     input.prevHash, input.pk, String(input.seq), input.eventType, input.entityId,
     input.actorId, input.itemType ?? '', String(input.deltaQty ?? 0), input.createdAt,
   ];
-  return fields.map((f) => `${f.length}:${f}`).join('');
+  // Coerce: a missing/non-string field must yield a hash MISMATCH, never a throw.
+  return fields.map((f) => { const s = String(f ?? ''); return `${s.length}:${s}`; }).join('');
 }
 
 // v1 (legacy pipe join) kept so already-written events remain verifiable.
@@ -32,13 +33,11 @@ function canonicalV1(input: AuditHashInput): string {
   ].join('|');
 }
 
-export const AUDIT_HASH_VERSION = 2;
-
 export function computeAuditEventHash(input: AuditHashInput): string {
   return createHash('sha256').update(canonicalV2(input)).digest('hex');
 }
 
-export function computeAuditEventHashV1(input: AuditHashInput): string {
+function computeAuditEventHashV1(input: AuditHashInput): string {
   return createHash('sha256').update(canonicalV1(input)).digest('hex');
 }
 
@@ -55,4 +54,3 @@ export function ceilToSecondIso(iso: string): string {
   return new Date(Math.ceil(ms / 1000) * 1000).toISOString();
 }
 
-export const nowIso = () => new Date().toISOString();

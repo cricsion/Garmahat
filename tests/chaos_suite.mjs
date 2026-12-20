@@ -1,5 +1,5 @@
 // Expanded failure-mode verification suite (12 deterministic scenarios).
-// API_URL=http://localhost:3003 (default: local server)
+// API_URL=http://localhost:3001 (default: local server)
 // API_URL=https://<api>.execute-api.ap-southeast-2.amazonaws.com BEARER_TOKEN=<cognito jwt>
 // Runs 12 deterministic scenarios and exits 0 only if every assertion passes.
 const rawBase = (process.env.API_URL || 'http://localhost:3001').replace(/\/$/, '');
@@ -181,7 +181,7 @@ async function scenario6() {
   check('LOW shelter => 409', 409, low.status, low.status === 409);
   check('surge errorCode', 'SURGE_MODE_CRITICAL_ONLY', low.body.errorCode, low.body.errorCode === 'SURGE_MODE_CRITICAL_ONLY');
   const b = await bundle('BND-20261217-01');
-  check('bundle stock untouched (50/v4)', '50/4', `${b?.availableQty}/${b?.version}`, b?.availableQty === 50 && b?.version === 4);
+  check('bundle stock untouched (50 @ version 4)', '50/4', `${b?.availableQty}/${b?.version}`, b?.availableQty === 50 && b?.version === 4);
   const crit = await claimAs('surge-vol', 'BND-20261217-01', 'SHL-HOWRAH-04', 'BLANKET', 3, 4);
   check('CRITICAL shelter => 200', 200, crit.status, crit.status === 200);
   const off = await req('PATCH', '/system/config', { surgeMode: false, expectedVersion: on.body.version }, undefined, 'chaos-coordinator', 'COORDINATOR');
@@ -310,9 +310,9 @@ async function scenario11() {
   check('timeline replayed operational events', '> 8', tl.body.frames?.length, (tl.body.frames?.length || 0) > 8);
   const tamper = await req('POST', '/ops/audit/simulate-tamper', {}, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('simulate-tamper 200', 200, tamper.status, tamper.status === 200);
-  const v2 = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
-  check('post-tamper verified false', false, v2.body.verified, v2.body.verified === false);
-  check('tampered seq detected', 2, v2.body.tamperedEvents?.[0]?.seq, v2.body.tamperedEvents?.[0]?.seq === 2);
+  const verifyAfterTamper = await req('GET', '/audit/verify', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
+  check('post-tamper verified false', false, verifyAfterTamper.body.verified, verifyAfterTamper.body.verified === false);
+  check('tampered seq detected', 2, verifyAfterTamper.body.tamperedEvents?.[0]?.seq, verifyAfterTamper.body.tamperedEvents?.[0]?.seq === 2);
   const inv = await req('GET', '/system/invariant', undefined, undefined, 'chaos-coordinator', 'COORDINATOR');
   check('stockDrift after tamper', 0, inv.body.stockDrift, inv.body.stockDrift === 0);
   check('custodyDrift after tamper', 0, inv.body.custodyDrift, inv.body.custodyDrift === 0);

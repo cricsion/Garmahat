@@ -27,14 +27,17 @@ export function saveQueue(queue: QueuedMutation[]) {
   catch { /* keep the in-memory queue; the mutation still proceeds this session */ }
 }
 
-function isHeaderRecord(v: unknown): v is Record<string, string> {
-  return !!v && typeof v === 'object' && !Array.isArray(v)
-    && Object.entries(v as Record<string, unknown>).every(([k, val]) => typeof k === 'string' && typeof val === 'string' && !CTL.test(String(val)));
-}
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // RFC 7230 token
+// fetch() rejects invalid header names and non-ByteString values; such an
+// entry would wedge the FIFO queue forever, so reject it at load time.
+const isHeaderRecord = (v: unknown): v is Record<string, string> =>
+  !!v && typeof v === 'object' && !Array.isArray(v)
+  && Object.entries(v as Record<string, unknown>).every(([k, val]) =>
+    HEADER_NAME.test(k) && typeof val === 'string' && !CTL.test(val) && !/[^\u0000-\u00ff]/.test(val));
 
 function sanitize(q: any): QueuedMutation | null {
   if (!q || typeof q !== 'object') return null;
-  if (typeof q.idempotencyKey !== 'string' || !q.idempotencyKey || CTL.test(q.idempotencyKey)) return null;
+  if (typeof q.idempotencyKey !== 'string' || !/^[A-Za-z0-9:._-]{1,255}$/.test(q.idempotencyKey)) return null;
   if (!['POST', 'PATCH'].includes(q.method) || typeof q.path !== 'string' || !q.path) return null;
   if (!q.body || typeof q.body !== 'object' || Array.isArray(q.body)) return null;
   if (!STATUSES.includes(q.status)) return null;

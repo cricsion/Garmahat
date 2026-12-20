@@ -14,7 +14,7 @@ const TOKEN = process.env.BEARER_TOKEN || 'demo-volunteer';
 const HUB = 'HUB-KOL-01';
 const CONCURRENCY = Math.max(2, Number(process.env.CONCURRENCY || 20));
 // Optional client-side in-flight cap (a production client's connection pool).
-// Default = CONCURRENCY (fire everything at once, per the design). Set
+// Default = CONCURRENCY (fire everything at once). Set
 // MAX_INFLIGHT=10 on accounts whose Lambda concurrency cap would throttle.
 const MAX_INFLIGHT = Math.max(1, Number(process.env.MAX_INFLIGHT || CONCURRENCY));
 let throttledRetries = 0;

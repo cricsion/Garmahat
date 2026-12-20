@@ -1,4 +1,4 @@
-// Demo seed (v2). Each hub has its own pickup PIN (hub staff quote it to
+// Demo seed. Each hub has its own pickup PIN (hub staff quote it to
 // volunteers; the coordinator screen displays them). Shelters carry a
 // per-itemType demands map with materialized remainingDemand, plus
 // legacy neededBlankets/deliveredBlankets projections for BLANKET.

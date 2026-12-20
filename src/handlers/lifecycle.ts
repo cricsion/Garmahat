@@ -110,7 +110,8 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
         if (tx.outcome === 'replay') return replayOf(tx.record);
         if (tx.outcome === 'mismatch') return mismatch();
         if (tx.outcome === 'notFound') throw new HttpError(404, 'TRANSFER_NOT_FOUND', 'Transfer not found.');
-        if (tx.outcome === 'targetMissing') throw new HttpError(404, 'BUNDLE_NOT_FOUND', `Target bundle ${body.targetBundleId || ''} not found at ${''}`);
+        if (tx.outcome === 'targetHubMissing') throw new HttpError(404, 'HUB_NOT_FOUND', 'Target hub no longer exists.');
+        if (tx.outcome === 'targetMissing') throw new HttpError(404, 'BUNDLE_NOT_FOUND', `Target bundle ${tx.targetBundleId || ''} not found at ${tx.targetHubId || ''}`);
         if (tx.outcome === 'targetMismatch') return conflict('TARGET_ITEMTYPE_MISMATCH', 'Target bundle holds a different itemType.');
         if (tx.outcome === 'insufficientTotal') return conflict('SOURCE_TOTAL_EXHAUSTED', 'Source totalQty is below the transfer qty.');
         if (tx.outcome === 'contention') return conflict('CONCURRENT_CONTENTION', 'Concurrent contention on the transfer; retry shortly.');
@@ -255,7 +256,7 @@ export async function lifecycleHandler(event: any, ctx: any = {}) {
     const limited = rateLimitExceeded(auth, event);
     if (limited) return json(limited.status, limited.body);
     // handoff/initiate is a code generator, not a charge-like mutation: the
-    // design document does not require an Idempotency-Key there.
+    // (no Idempotency-Key is required for initiate).
     const isHandoffInitiate = action === 'handoff' && seg[4] === 'initiate';
     const idemKey = isHandoffInitiate ? null : `${auth.userId}:${requireIdempotencyKey(event)}`;
     const body = parseBody(event);

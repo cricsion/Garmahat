@@ -45,7 +45,7 @@ Parameters:
     AllowedValues:
     - 'true'
     - 'false'
-    Description: "Set Lambda reserved concurrency (bulkheads per PLAN \xA7F). Disable\
+    Description: "Set Lambda reserved concurrency (bulkheads). Disable\
       \ in accounts whose Lambda concurrency limit can't spare the reservations."
   EnableWebsite:
     Type: String
@@ -569,7 +569,7 @@ Resources:
         Fn::Sub:
           - |
             {
-              "Comment": "Garmahat v4 dynamic lease watchdog: Wait(TimestampPath) -> CheckOrRollbackLease -> Choice loop",
+              "Comment": "Garmahat dynamic lease watchdog: Wait(TimestampPath) -> CheckOrRollbackLease -> Choice loop",
               "StartAt": "WaitUntilLeaseExpiry",
               "States": {
                 "WaitUntilLeaseExpiry": {
@@ -1540,7 +1540,7 @@ Resources:
       AlarmName:
         Fn::Sub: garmahat-${Stage}-api-5xx-rate
       AlarmDescription: HTTP API 5xx error rate above 1% for 2 consecutive minutes
-        (PLAN H.1); paging alarm (code-deploy canaries use the per-function Lambda Errors alarms).
+        ; paging alarm (code-deploy canaries use the per-function Lambda Errors alarms).
       Metrics:
       - Id: m_5xx
         MetricStat:

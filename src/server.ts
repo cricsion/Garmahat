@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { getStore } from './store/index.js';
 import { getAuth } from './lib/auth.js';
 import { claimHandler } from './handlers/claim.js';
-import { lifecycleHandler, leaseRollbackHandler } from './handlers/lifecycle.js';
+import { lifecycleHandler } from './handlers/lifecycle.js';
 import { queryHandler } from './handlers/query.js';
 import { json } from './lib/http.js';
 import { observed } from './lib/observe.js';
@@ -95,7 +95,7 @@ async function main() {
       const seg = url.pathname.split('/').filter(Boolean);
       // Demo reseed, gated behind ALLOW_DEMO_RESET=true and COORDINATOR role
       // (matching the parameter-gated POST /v1/seed route in template.yaml).
-      if (req.method === 'POST' && (url.pathname === '/v1/seed' || url.pathname === '/v1/demo/reset')) {
+      if (req.method === 'POST' && url.pathname === '/v1/seed') {
         if (process.env.ALLOW_DEMO_RESET !== 'true') { send(json(403, { errorCode: 'DEMO_RESET_DISABLED', message: 'Set ALLOW_DEMO_RESET=true to enable demo reseeding.' })); return; }
         const seedAuth = getAuth(event);
         if (seedAuth.role !== 'COORDINATOR') { send(json(403, { errorCode: 'FORBIDDEN', message: 'COORDINATOR role required to reseed demo data.' })); return; }

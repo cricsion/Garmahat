@@ -15,7 +15,7 @@ function demandOf(s: any, itemType: string) {
   return s.demands[itemType] || { needed: 0, inTransit: 0, delivered: 0, remainingDemand: 0 };
 }
 
-// In-memory store implementing the v2 single-table shapes.
+// In-memory store implementing the single-table shapes.
 // Every mutating method runs synchronously between check and write, which
 // makes it atomic in Node's single thread (local analogue of DynamoDB
 // TransactWriteItems + ConditionExpressions).
@@ -79,7 +79,7 @@ export class LocalStore {
   audit(entityKey: string, eventType: string, actorId: string, metadata: any = {}, extra: any = {}) {
     const createdAt = nowIso();
     const chainExempt = !!extra.chainExempt;
-    const pk = chainExempt ? 'TELEMETRY#CONFLICT' : entityKey;
+    const pk = chainExempt ? (extra.auditPk || 'TELEMETRY#CONFLICT') : entityKey;
     const prior = chainExempt ? null : [...this.auditLog].reverse().find((e) => e.entityKey === pk && !e.chainExempt);
     const seq = chainExempt ? null : (prior?.seq || 0) + 1;
     const prevHash = chainExempt ? null : (prior?.eventHash || 'GENESIS');
@@ -153,7 +153,7 @@ export class LocalStore {
     this.audit(`SYSTEM#${bundleId}`, 'CONFLICT_409', actorId, { errorCode, bundleId }, { actorRole, itemType, entityId: bundleId, latencyMs, chainExempt: true });
   }
   async putReplayAudit({ idemKey, actorId, actorRole, route, latencyMs }: any) {
-    this.audit(`SYSTEM#${idemKey}`, 'IDEMPOTENT_REPLAY', actorId, { route, idemKey }, { actorRole, entityId: idemKey, latencyMs, chainExempt: true });
+    this.audit(`SYSTEM#${idemKey}`, 'IDEMPOTENT_REPLAY', actorId, { route, idemKey }, { actorRole, entityId: idemKey, latencyMs, chainExempt: true, auditPk: 'TELEMETRY#REPLAY' });
   }
 
   // — atomic bundle decrement + shelter demand guard + claim + idem + audit.
@@ -684,7 +684,10 @@ export class LocalStore {
     const pks: string[] = entityKey ? [entityKey] : [...new Set([...this.chainHeads.keys(), ...chained.map((e) => e.entityKey)])];
     const tamperedEvents: any[] = [];
     let eventsChecked = 0;
+    let unverifiableEvents = 0;
     for (const pk of pks) {
+      const unverifiable = this.auditLog.filter((e) => e.entityKey === pk && !e.chainExempt && (typeof e.seq !== 'number' || typeof e.eventHash !== 'string')).length;
+      unverifiableEvents += unverifiable;
       const chain = chained.filter((e) => e.entityKey === pk && typeof e.seq === 'number' && typeof e.eventHash === 'string').sort((a, b) => a.seq - b.seq);
       if (chain.length && chain[0].seq !== 1) tamperedEvents.push({ pk, sk: `EVENT#${chain[0].eventId}`, seq: chain[0].seq, reason: 'MISSING_PREFIX_EVENT' });
       const head = this.chainHeads.get(pk);
@@ -704,7 +707,7 @@ export class LocalStore {
         }
       }
     }
-    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, tamperedEvents, verifiedAt: nowIso() };
+    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, unverifiableEvents, tamperedEvents, verifiedAt: nowIso() };
   }
   async getTimeline({ limit = 250 }: any = {}) {
     const evs = this.auditLog.filter((e) => e.seedEpochId === this.seedEpochId); // fold all, truncate after
@@ -772,7 +775,7 @@ export class LocalStore {
       totals.inTransitQty += r.inTransitQty; totals.remainderHeldQty += r.remainderHeldQty;
       totals.transferInTransitQty += r.transferInTransitQty; totals.deliveredQty += r.deliveredQty;
     }
-    // v3 custody invariant: volunteer-held totals must equal live claim custody.
+    // Custody invariant: volunteer-held totals must equal live claim custody.
     let shelterDemandDrift = 0;
     for (const s of this.shelters.values()) {
       if (s.status === 'CLOSED') continue;

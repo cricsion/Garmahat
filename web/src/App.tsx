@@ -99,7 +99,7 @@ function Countdown({ expiresAt, now }: { expiresAt?: string; now: number }) {
   return <span className={`countdown${r.urgent ? ' urgent' : ''}`}>{r.label === 'expired' ? 'expired' : `${r.label} left`}</span>;
 }
 
-// Feature 8: 3s ETag polling, pauses on hidden tab / offline, 304 = no re-render.
+// 3s ETag polling: pauses on hidden tab / offline, 304 = no re-render.
 function useSnapshotPolling(role: Role, paused: boolean, onSnapshot: (s: any) => void) {
   const etagRef = useRef<string | null>(null);
   const pausedRef = useRef(paused);
@@ -187,7 +187,7 @@ export default function App() {
   const [jwtDraft, setJwtDraft] = useState(() => localStorage.getItem(ACTIVE_TOKEN_KEY) || '');
   const [authClaims, setAuthClaims] = useState<any>(() => decodeJwtClaims(localStorage.getItem(ACTIVE_TOKEN_KEY)));
   const [activeUser, setActiveUser] = useState<string | null>(() => localStorage.getItem(ACTIVE_USER_KEY));
-  // v4: lease extension, inter-hub transfers, shelter closure, audit verification & time-travel replay
+  // Lease extension, inter-hub transfers, shelter closure, audit verification & time-travel replay.
   const [extendedByClaim, setExtendedByClaim] = useState<Record<string, number>>({});
   const [transferDraft, setTransferDraft] = useState<{ sourceHubId: string; targetHubId: string; itemType: ItemType; qty: number; sourceBundleId: string; targetBundleId: string }>({
     sourceHubId: 'HUB-KOL-01', targetHubId: 'HUB-KOL-01', itemType: 'BLANKET', qty: 5, sourceBundleId: '', targetBundleId: '',
@@ -287,7 +287,7 @@ export default function App() {
 
   const refreshAll = useCallback(async () => { refreshNow(); await loadClaims(); loadRecommendations(); loadOps(); loadTransfers(); }, [refreshNow, loadClaims, loadRecommendations, loadOps, loadTransfers]);
 
-  // ---- Offline queue (Feature 4) -------------------------------------------
+  // ---- Offline mutation queue ----------------------------------------------
   const queueOrSend = async (method: 'POST' | 'PATCH', path: string, body: any) => {
     const key = uuid();
     // Persist the key BEFORE the first attempt: a dropped response
@@ -339,6 +339,11 @@ export default function App() {
           else if (r.status >= 400) commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'FAILED', lastError: `${r.status} ${r.data.errorCode || ''}` }));
           else commit(removeEntry(queueRef.current, entry.idempotencyKey));
         } catch (e: any) {
+          if (e?.name === 'TypeError') {
+            // Invalid header/body for this entry: retrying can never succeed.
+            commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'FAILED', lastError: e.message }));
+            continue;
+          }
           commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'QUEUED', lastError: e.message }));
           break;
         }
@@ -444,7 +449,7 @@ export default function App() {
     await refreshAll();
   }
 
-  // ---- v3 actions ----------------------------------------------------------
+  // ---- operational actions: cancel, hand-off, extension, dispatch recommender --
   async function doCancel(c: any) {
     const r = await apiDetailed(role, 'POST', `claims/${c.claimId}/cancel`, { reason: 'Cancelled before pickup' }, uuid());
     say(r.status === 200 ? 'ok' : 'err', r.status === 200 ? `Cancelled ${c.claimId} (no reliability penalty)` : `${r.status} ${r.data.errorCode || ''}: ${r.data.message}`);
@@ -530,7 +535,7 @@ export default function App() {
     refreshAll();
   }
 
-  // ---- v4 actions: transfers, shelter closure, audit verification, replay ---
+  // ---- transfers, shelter closure, audit verification, replay -----------------
   async function dispatchTransfer() {
     if (!transferSourceBundleId || !transferTargetBundleId) return say('err', 'Pick a source and a target bundle first');
     const r = await apiDetailed(role, 'POST', 'transfers', {
@@ -621,7 +626,7 @@ export default function App() {
     } catch (e: any) { say('err', `${e.status || ''} ${e.data?.errorCode || ''}: ${e.message}`); }
   }
 
-  // ---- Demo Lab Fault Matrix (#9) -----------------------------------------
+  // ---- Demo Lab fault matrix -----------------------------------------------
   async function testSurgeBlock() {
     if (!surgeMode) {
       setFaultResult('Cold-Wave Surge is OFF — enable Surge first to test the 409 lock without creating a claim.');
@@ -703,7 +708,7 @@ export default function App() {
     await refreshAll();
   }
 
-  // ---- Demo Lab: 20-volunteer stampede (Feature 6) -------------------------
+  // ---- Demo Lab: 20-volunteer stampede -------------------------------------
   async function runStampede() {
     setStampedeSummary('running…');
     setTiles(Array.from({ length: 20 }, () => ({ state: 'pending', text: 'Pending' })));
@@ -842,7 +847,7 @@ export default function App() {
     <div>
       <header>
         <div>
-          <h1>🧣 Garmahat v4 — Winter Relief Dispatch</h1>
+          <h1>🧣 Garmahat — Winter Relief Dispatch</h1>
           <p>Atomic claims · shelter demand guards · partial drop-off · offline queue · audit ledger</p>
         </div>
         <div className="row" style={{ marginTop: 0 }}>

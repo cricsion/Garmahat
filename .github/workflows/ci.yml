@@ -253,7 +253,7 @@ jobs:
           npm run build:web
           BUCKET=$(aws cloudformation describe-stacks --stack-name garmahat-staging --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='WebsiteBucket'].OutputValue" --output text)
           if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then echo "No WebsiteBucket output (EnableWebsite=false) - skipping SPA sync"; exit 0; fi
-          # Hashed Vite assets: immutable year-long cache (PLAN D); index.html: revalidate.
+          # Hashed Vite assets: immutable year-long cache; index.html: revalidate.
           aws s3 sync frontend-dist "s3://$BUCKET" --region ap-southeast-2 --delete --exclude index.html \
             --cache-control "max-age=31536000, immutable"
           aws s3 cp frontend-dist/index.html "s3://$BUCKET/index.html" --region ap-southeast-2 \
@@ -326,7 +326,7 @@ jobs:
           BUCKET=$(aws cloudformation describe-stacks --stack-name garmahat --region ap-southeast-2 --query "Stacks[0].Outputs[?OutputKey=='WebsiteBucket'].OutputValue" --output text)
           if [ -z "$BUCKET" ] || [ "$BUCKET" = "None" ]; then echo "No WebsiteBucket output (EnableWebsite=false) - skipping SPA sync"; exit 0; fi
           VITE_API_URL="$API_URL_VALUE" npm run build:web
-          # Hashed Vite assets: immutable year-long cache (PLAN D); index.html: revalidate.
+          # Hashed Vite assets: immutable year-long cache; index.html: revalidate.
           aws s3 sync frontend-dist "s3://$BUCKET" --region ap-southeast-2 --delete --exclude index.html \
             --cache-control "max-age=31536000, immutable"
           aws s3 cp frontend-dist/index.html "s3://$BUCKET/index.html" --region ap-southeast-2 \

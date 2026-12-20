@@ -347,7 +347,7 @@ export class DynamoStore {
     await this._send(new PutCommand({ TableName: TABLE(), Item: auditItem('TELEMETRY#REPLAY', ev) }));
   }
 
-  // — 5-item transaction: bundle stock, shelter demand, claim, idem, audit.
+  // Transaction items: bundle stock, shelter demand, quota, surge check, claim, idem, audit, head guard.
   // Item order is FIXED so CancellationReasons indices are stable:
   // [0] bundle [1] shelter [2] quota [3] surge ConditionCheck [4] claim [5] idem [6] audit
   async createClaimTx({ idemKey, hash, claim, requestedQty, expectedVersion, responseBody, isPriority }: any) {
@@ -513,7 +513,7 @@ export class DynamoStore {
       await this._send(TW({
         TransactItems: [
           { Update: { TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-            UpdateExpression: 'SET #s = :st, GSI2SK = :g, deliveredQty = :del, remainderQty = :rem, deliveredAt = :t, notes = :n, updatedAt = :t',
+            UpdateExpression: 'SET #s = :st, GSI2SK = :g, deliveredQty = :del, remainderQty = :rem, deliveredAt = :t, notes = :n, updatedAt = :t REMOVE manualActionRequired, manualActionReason',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: { ':st': status, ':g': `STATUS#${status}#${claimId}`, ':del': deliveredQty, ':rem': rem, ':t': responseBody.deliveredAt, ':n': notes || '', ':p': 'PICKED_UP', ':sh': claim.shelterId, ':vol': claim.volunteerId },
             ConditionExpression: '#s = :p AND shelterId = :sh AND volunteerId = :vol' } },
@@ -624,7 +624,7 @@ export class DynamoStore {
       await this._send(TW({
         TransactItems: [
           { Update: { TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-            UpdateExpression: 'SET #s = :d, GSI2SK = :g, remainderQty = :z, resolvedVia = :rv, updatedAt = :t',
+            UpdateExpression: 'SET #s = :d, GSI2SK = :g, remainderQty = :z, resolvedVia = :rv, updatedAt = :t REMOVE manualActionRequired, manualActionReason',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: { ':d': 'DELIVERED', ':g': `STATUS#DELIVERED#${claimId}`, ':z': 0, ':rv': 'reassigned', ':t': nowIso(), ':p': 'PARTIALLY_DELIVERED' },
             ConditionExpression: '#s = :p AND remainderQty > :z' } },
@@ -721,7 +721,7 @@ export class DynamoStore {
       await this._send(TW({
         TransactItems: [
           { Update: { TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-            UpdateExpression: 'SET #s = :e, GSI2SK = :g, updatedAt = :t',
+            UpdateExpression: 'SET #s = :e, GSI2SK = :g, updatedAt = :t REMOVE manualActionRequired, manualActionReason',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: { ':e': 'EXPIRED', ':g': `STATUS#EXPIRED#${claimId}`, ':t': nowIso(), ':c': 'CLAIMED', ':sh': claim.shelterId, ':now': nowIso() },
             ConditionExpression: '#s = :c AND shelterId = :sh AND (attribute_not_exists(leaseExpiresAt) OR leaseExpiresAt <= :now)' } },
@@ -874,7 +874,7 @@ export class DynamoStore {
   }
 
 
-  // ---- v3: cancellation, hand-off, DLQ, custody invariant ------------------
+  // ---- cancellation, hand-off, DLQ, custody invariant -----------------------
   async cancelTx({ claimId, idemKey, hash, reason, actorId, actorRole, responseBody }: any) {
     const prior = await this.getIdem(idemKey);
     if (prior) return prior.requestHash !== hash ? { outcome: 'mismatch', record: prior } : { outcome: 'replay', record: prior };
@@ -887,7 +887,7 @@ export class DynamoStore {
       await this._send(TW({
         TransactItems: [
           { Update: { TableName: TABLE(), Key: { PK: `CLAIM#${claimId}`, SK: 'META' },
-            UpdateExpression: 'SET #s = :c, GSI2SK = :g, cancelledAt = :t, cancelReason = :r, updatedAt = :t',
+            UpdateExpression: 'SET #s = :c, GSI2SK = :g, cancelledAt = :t, cancelReason = :r, updatedAt = :t REMOVE manualActionRequired, manualActionReason',
             ExpressionAttributeNames: { '#s': 'status' },
             ExpressionAttributeValues: { ':c': 'CANCELLED', ':g': `STATUS#CANCELLED#${claimId}`, ':t': nowIso(), ':r': reason || '', ':claimed': 'CLAIMED', ':sh': claim.shelterId },
             ConditionExpression: '#s = :claimed AND shelterId = :sh' } },
@@ -1277,11 +1277,14 @@ export class DynamoStore {
     const tr = await this.getTransfer(transferId);
     if (!tr) return { outcome: 'notFound' };
     if (tr.status !== 'IN_TRANSIT') return { outcome: 'notInTransit', status: tr.status };
+    if (tr.targetBundleId === 'NEW' && !(await this.getHub(tr.targetHubId))) return { outcome: 'targetHubMissing' };
     const target = tr.targetBundleId === 'NEW' ? null : await this.getBundle(tr.targetHubId, tr.targetBundleId);
-    if (!target && tr.targetBundleId !== 'NEW') return { outcome: 'targetMissing' };
+    if (!target && tr.targetBundleId !== 'NEW') return { outcome: 'targetMissing', targetHubId: tr.targetHubId, targetBundleId: tr.targetBundleId };
     if (target && (target.itemType || 'BLANKET') !== tr.itemType) return { outcome: 'targetMismatch' };
     const ev = await this._chainedAudit(`TRANSFER#${transferId}`, 'TRANSFER_RECEIVED', actorId, { qty: tr.qty }, { actorRole, itemType: tr.itemType, entityId: transferId, deltaQty: tr.qty });
     const targetBundleId = target ? tr.targetBundleId : `BND-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 1e6).toString(36).toUpperCase()}`;
+    const completedAt = nowIso();
+    const finalBody = { ...tr, status: 'COMPLETED', targetBundleId, completedAt };
     const items: any[] = [
       { Update: { TableName: TABLE(), Key: { PK: `TRANSFER#${transferId}`, SK: 'META' },
         UpdateExpression: 'SET #s = :completed, GSI2PK = :g, completedAt = :t, targetBundleId = :tb',
@@ -1299,7 +1302,7 @@ export class DynamoStore {
         ExpressionAttributeValues: { ':avail': 'AVAILABLE', ':g': 'STATUS#AVAILABLE', ':t': nowIso(), ':qty': tr.qty, ':one': 1, ':it': tr.itemType },
         ConditionExpression: 'attribute_exists(PK) AND itemType = :it' } }]
         : [{ Put: { TableName: TABLE(), Item: bundleItem({ hubId: tr.targetHubId, bundleId: targetBundleId, itemType: tr.itemType, sizeMix: null, totalQty: tr.qty, availableQty: tr.qty, version: 0, status: 'AVAILABLE', updatedAt: nowIso() }), ConditionExpression: 'attribute_not_exists(PK)' } }]),
-      { Put: { TableName: TABLE(), Item: idemItem(idemKey, hash, 200, responseBody), ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)' } },
+      { Put: { TableName: TABLE(), Item: idemItem(idemKey, hash, 200, finalBody), ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)' } },
       { Put: { TableName: TABLE(), Item: auditItem(`TRANSFER#${transferId}`, ev) } },
       headGuard(ev),
     ];
@@ -1324,7 +1327,7 @@ export class DynamoStore {
         throw e;
       }
     }
-    return { outcome: 'ok', transfer: { ...tr, status: 'COMPLETED', targetBundleId } };
+    return { outcome: 'ok', transfer: finalBody };
   }
   async cancelTransferTx({ transferId, idemKey, hash, actorId, actorRole, responseBody }: any) {
     const prior = await this.getIdem(idemKey);
@@ -1345,7 +1348,7 @@ export class DynamoStore {
             UpdateExpression: 'SET updatedAt = :t, #st = :st, GSI1PK = :g ADD availableQty :qty, #v :one',
             ExpressionAttributeNames: { '#v': 'version', '#st': 'status' },
             ExpressionAttributeValues: { ':t': nowIso(), ':qty': tr.qty, ':one': 1, ':st': 'AVAILABLE', ':g': 'STATUS#AVAILABLE' } } },
-          { Put: { TableName: TABLE(), Item: idemItem(idemKey, hash, 200, responseBody), ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)' } },
+          { Put: { TableName: TABLE(), Item: idemItem(idemKey, hash, 200, { ...tr, status: 'CANCELLED', cancelledAt: nowIso() }), ConditionExpression: 'attribute_not_exists(PK) AND attribute_not_exists(SK)' } },
           { Put: { TableName: TABLE(), Item: auditItem(`TRANSFER#${transferId}`, ev) } },
           headGuard(ev),
         ],
@@ -1408,7 +1411,14 @@ export class DynamoStore {
       }));
     } catch (e: any) {
       if (isCancelled(e) || e?.name === 'TransactionConflictException') {
-        if (isCancelled(e)) { const rep = await this._idemAfterCancel(idemKey, hash); if (rep) return rep; }
+        if (isCancelled(e)) {
+          const rep = await this._idemAfterCancel(idemKey, hash);
+          if (rep) {
+            // Same-key race: a phase-1-only body is not a success replay.
+            if (rep.outcome === 'replay' && !rep.record?.responseBody?.summary) return { outcome: 'sagaIncomplete', record: rep.record };
+            return rep;
+          }
+        }
         const fresh = await this.getShelter(shelterId);
         if (fresh?.status === 'CLOSED') return { outcome: 'alreadyClosed' };
         return { outcome: 'versionConflict', currentVersion: fresh?.version };
@@ -1419,7 +1429,9 @@ export class DynamoStore {
     // Strongly consistent active set: GSI2 is fast but eventually consistent,
     // so union it with a consistent base-table scan filtered by shelterId.
     const activeMap = new Map<string, any>();
-    for (const c of await this.listClaims({ shelterId })) activeMap.set(c.claimId, c);
+    for (const c of await this.listClaims({ shelterId })) {
+      if (['CLAIMED', 'PICKED_UP'].includes(c.status)) activeMap.set(c.claimId, c);
+    }
     {
       const { ScanCommand } = await this._lib();
       let sk: any = undefined;
@@ -1431,7 +1443,13 @@ export class DynamoStore {
         sk = r.LastEvaluatedKey;
       } while (sk);
     }
-    const active = [...activeMap.values()];
+    // Re-read every candidate consistently: a stale GSI2 image can list a
+    // claim that already moved to another shelter.
+    const active: any[] = [];
+    for (const c of activeMap.values()) {
+      const fresh = await this.getClaim(c.claimId);
+      if (fresh && fresh.shelterId === shelterId && ['CLAIMED', 'PICKED_UP'].includes(fresh.status)) active.push(fresh);
+    }
     const markManual = async (claimId: string, reason: string): Promise<boolean> => {
       const { UpdateCommand } = await this._lib();
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -1494,7 +1512,7 @@ export class DynamoStore {
       console.error(JSON.stringify({ outcome: 'saga_phase2_error', shelterId, error: String(e) }));
     }
     const closed = await this.getShelter(shelterId);
-    const summary = { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length };
+    const summary = { totalAffected: active.length, rerouted: results.filter((r) => r.outcome === 'REROUTED').length, needsManualAction: results.filter((r) => r.outcome === 'NEEDS_MANUAL_ACTION').length, flagWriteFailed: results.filter((r) => r.outcome === 'MANUAL_FLAG_WRITE_FAILED').length };
     // Persist the truthful final report on the idempotency record so a replay
     // returns it (and never claims success for an unfinished saga).
     try {
@@ -1545,9 +1563,7 @@ export class DynamoStore {
 
   //
   async verifyAudit({ entityKey }: any = {}) {
-    const recent = await this.listAudit({ limit: 100 });
     let allPks: string[] = [];
-    let legacyNoHeads = false;
     if (!entityKey) {
       // Union of every aggregate's HEAD and the recent events: a deleted HEAD
       // (or a whole deleted chain) must still be visited and reported.
@@ -1555,7 +1571,7 @@ export class DynamoStore {
       const heads: any[] = [];
       let hk: any = undefined;
       do {
-        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :h', ExpressionAttributeValues: { ':h': 'AUDIT#HEAD' }, ProjectionExpression: 'PK', ExclusiveStartKey: hk }));
+        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'SK = :h', ExpressionAttributeValues: { ':h': 'AUDIT#HEAD' }, ProjectionExpression: 'PK', ExclusiveStartKey: hk, ConsistentRead: true }));
         heads.push(...(r.Items || [])); hk = r.LastEvaluatedKey;
       } while (hk);
       // Discover chains from BOTH the HEAD anchors and the events themselves:
@@ -1563,17 +1579,15 @@ export class DynamoStore {
       const eventPks: string[] = [];
       let ek: any = undefined;
       do {
-        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'begins_with(SK, :ev)', ExpressionAttributeValues: { ':ev': 'EVENT#' }, ProjectionExpression: 'PK', ExclusiveStartKey: ek }));
+        const r = await this._send(new ScanCommand({ TableName: TABLE(), FilterExpression: 'begins_with(SK, :ev)', ExpressionAttributeValues: { ':ev': 'EVENT#' }, ProjectionExpression: 'PK', ExclusiveStartKey: ek, ConsistentRead: true }));
         eventPks.push(...(r.Items || []).map((i: any) => i.PK)); ek = r.LastEvaluatedKey;
       } while (ek);
       allPks = [...new Set([...heads.map((h: any) => h.PK), ...eventPks])];
-      // legacyNoHeads no longer suppresses MISSING_HEAD: a legacy event has no
-      // numeric seq/eventHash and is filtered out of `chain` anyway.
-      legacyNoHeads = false;
     }
     const pks: string[] = entityKey ? [entityKey] : allPks;
     const tamperedEvents: any[] = [];
     let eventsChecked = 0;
+    let unverifiableEvents = 0;
     const { QueryCommand } = await this._lib();
     for (const pk of pks) {
       const chainItems: any[] = [];
@@ -1583,6 +1597,8 @@ export class DynamoStore {
         chainItems.push(...(r.Items || []));
         startKey = r.LastEvaluatedKey;
       } while (startKey);
+      const unverifiable = chainItems.filter((i: any) => i.eventType && !i.chainExempt && (typeof i.seq !== 'number' || typeof i.eventHash !== 'string')).length;
+      unverifiableEvents += unverifiable;
       const chain = chainItems.filter((i: any) => i.eventType && !i.chainExempt && typeof i.seq === 'number' && typeof i.eventHash === 'string').sort((a: any, b: any) => a.seq - b.seq);
       if (chain.length && chain[0].seq !== 1) tamperedEvents.push({ pk, sk: chain[0].SK, seq: chain[0].seq, reason: 'MISSING_PREFIX_EVENT' });
       const { GetCommand } = await this._lib();
@@ -1590,7 +1606,7 @@ export class DynamoStore {
       const tail = chain[chain.length - 1];
       if (head && !tail) {
         tamperedEvents.push({ pk, sk: 'AUDIT#HEAD', seq: head.seq, reason: 'MISSING_CHAIN_EVENTS' });
-      } else if (!head && tail && !legacyNoHeads) {
+      } else if (!head && tail) {
         // A legacy table with no HEAD items at all is unverifiable, not tampered.
         tamperedEvents.push({ pk, sk: tail.SK, seq: tail.seq, reason: 'MISSING_HEAD' });
       } else if (head && tail && (head.seq !== tail.seq || head.hash !== tail.eventHash)) {
@@ -1603,19 +1619,22 @@ export class DynamoStore {
         if (prev && e.prevHash !== prev.eventHash) tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'PREV_HASH_MISMATCH' });
         if (!prev && e.seq === 1 && e.prevHash !== 'GENESIS') tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'MISSING_GENESIS' });
         const recomputedHash = computeAuditEventHash({ prevHash: e.prevHash, pk: e.entityKey || pk, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt });
-        if (!matchesAuditHash({ prevHash: e.prevHash, pk: e.entityKey || pk, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt }, e.eventHash)) {
-          tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+        try {
+          if (!matchesAuditHash({ prevHash: e.prevHash, pk: e.entityKey || pk, seq: e.seq, eventType: e.eventType, entityId: e.entityId, actorId: e.actorId, itemType: e.itemType, deltaQty: e.deltaQty, createdAt: e.createdAt }, e.eventHash)) {
+            tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'HASH_MISMATCH', storedHash: e.eventHash, recomputedHash });
+          }
+        } catch (err: any) {
+          tamperedEvents.push({ pk, sk: e.SK, seq: e.seq, reason: 'MALFORMED_EVENT', error: String(err) });
         }
       }
     }
-    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, tamperedEvents, legacyNoHeads, verifiedAt: nowIso() };
+    return { verified: tamperedEvents.length === 0, chainsChecked: pks.length, eventsChecked, unverifiableEvents, tamperedEvents, verifiedAt: nowIso() };
   }
   async getTimeline({ limit = 250 }: any = {}) {
     const epoch = await this._epoch();
     const { QueryCommand } = await this._lib();
     const evs: any[] = [];
     let startKey: any = undefined;
-    let reachedOlderEpoch = false;
     do {
       // Newest first: the active epoch is the most recent, so it is collected
       // before any older epoch can consume the scan budget.

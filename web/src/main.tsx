@@ -17,7 +17,7 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
       <div style={{ fontFamily: 'system-ui', padding: 24 }}>
         <h2>Something went wrong</h2>
         <p style={{ color: '#b91c1c' }}>{String(this.state.error.message)}</p>
-        <button onClick={() => { localStorage.removeItem('garmahat:active-token'); localStorage.removeItem('garmahat:active-user'); localStorage.removeItem('garmahat_offline_queue_v1'); location.reload(); }}>
+        <button onClick={() => { try { localStorage.removeItem('garmahat:active-token'); localStorage.removeItem('garmahat:active-user'); localStorage.removeItem('garmahat_offline_queue_v1'); } catch { /* storage blocked */ } location.reload(); }}>
           Clear saved token &amp; reload
         </button>
       </div>
