@@ -54,11 +54,12 @@ function authHeaders(role: Role): Record<string, string> {
   };
 }
 
-async function apiDetailed(role: Role, method: string, path: string, body?: unknown, idemKey?: string, user?: string, authOverride?: string) {
+async function apiDetailed(role: Role, method: string, path: string, body?: unknown, idemKey?: string, user?: string, baseHeadersOverride?: Record<string, string>) {
   const t0 = performance.now();
-  const headers: Record<string, string> = authOverride
-    ? { 'content-type': 'application/json', authorization: authOverride, ...(idemKey ? { 'idempotency-key': idemKey } : {}) }
-    : { ...authHeaders(role), ...(idemKey ? { 'idempotency-key': idemKey } : {}) };
+  const headers: Record<string, string> = {
+    ...(baseHeadersOverride || authHeaders(role)),
+    ...(idemKey ? { 'idempotency-key': idemKey } : {}),
+  };
   // X-Demo-* overrides identity when ALLOW_DEMO_AUTH is on: never send it
   // together with a real Cognito JWT.
   if (user && !localStorage.getItem(ACTIVE_TOKEN_KEY) && !localStorage.getItem(`garmahat:${role.toLowerCase()}-token`)) headers['x-demo-user-id'] = user;
@@ -106,21 +107,26 @@ function useSnapshotPolling(role: Role, paused: boolean, onSnapshot: (s: any) =>
   useEffect(() => { pausedRef.current = paused; }, [paused]);
   useEffect(() => { cbRef.current = onSnapshot; }, [onSnapshot]);
 
+  const generationRef = useRef(0);
   const poll = useCallback(async (force = false) => {
     if (pausedRef.current || document.hidden) return;
+    const generation = generationRef.current;
     try {
       const headers: Record<string, string> = authHeaders(role);
       if (etagRef.current && !force) headers['if-none-match'] = etagRef.current;
       const res = await fetch(`${API_BASE}/v1/snapshot`, { headers });
       if (res.status === 304) return;
       if (!res.ok) return;
+      const payload = await res.json();
+      if (generation !== generationRef.current) return; // role changed mid-flight
       const etag = res.headers.get('etag');
       if (etag) etagRef.current = etag;
-      cbRef.current(await res.json());
+      cbRef.current(payload);
     } catch { /* transient network failure: next tick retries */ }
   }, [role]);
 
   useEffect(() => {
+    generationRef.current += 1;
     etagRef.current = null;
     let stopped = false;
     let t: ReturnType<typeof setTimeout>;
@@ -274,7 +280,7 @@ export default function App() {
   }, [role]);
   useEffect(() => {
     const on = () => setOnline(true); const off = () => setOnline(false);
-    const onStorage = (e: StorageEvent) => { if (e.key === QUEUE_KEY) setQueue(loadQueue()); };
+    const onStorage = (e: StorageEvent) => { if (e.key === QUEUE_KEY) { const q = loadQueue({ normalizeSyncing: false }); queueRef.current = q; setQueue(q); } };
     window.addEventListener('online', on); window.addEventListener('offline', off); window.addEventListener('storage', onStorage);
     return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); window.removeEventListener('storage', onStorage); };
   }, []);
@@ -286,21 +292,29 @@ export default function App() {
     const key = uuid();
     // Persist the key BEFORE the first attempt: a dropped response
     // can then always be retried idempotently, online or offline.
-    const authHeader = authHeaders(role).authorization;
-    setQueue((q) => enqueue(q, { idempotencyKey: key, role, authHeader, method, path, body }));
+    const headers = authHeaders(role);
+    // Persist synchronously BEFORE the first attempt (not inside a React
+    // updater, which may run later): a dropped response is always retryable.
+    const next = enqueue(queueRef.current, { idempotencyKey: key, role, authHeaders: headers, method, path, body });
+    queueRef.current = next;
     if (isOffline) {
+      setQueue(next);
       say('info', `Queued offline (safe-retry key ${key.slice(0, 8)})`);
       return null;
     }
+    // Mark SYNCING synchronously (queueRef, not just state) so a same-tick
+    // second click can't make the flush send this entry twice.
+    const patched = patchEntry(next, key, { status: 'SYNCING' });
+    queueRef.current = patched; setQueue(patched);
+    const commit = (q: QueuedMutation[]) => { queueRef.current = q; setQueue(q); };
     try {
       const r = await apiDetailed(role, method, path, body, key);
-      if (r.status < 400) setQueue((q) => removeEntry(q, key));
-      else if (r.status === 409) setQueue((q) => patchEntry(q, key, { status: 'CONFLICT', lastError: `${r.data.errorCode}: ${r.data.message}` }));
-      else if (r.status === 429 || r.status >= 500) setQueue((q) => patchEntry(q, key, { status: 'FAILED', lastError: r.status === 429 ? 'THROTTLED (retry)' : `${r.status}` }));
-      else setQueue((q) => removeEntry(q, key));
+      if (r.status < 400) commit(removeEntry(queueRef.current, key));
+      else if (r.status === 409) commit(patchEntry(queueRef.current, key, { status: 'CONFLICT', lastError: `${r.data.errorCode}: ${r.data.message}` }));
+      else commit(patchEntry(queueRef.current, key, { status: 'FAILED', lastError: `${r.status} ${r.data?.errorCode || ''}` }));
       return r;
     } catch (e: any) {
-      setQueue((q) => patchEntry(q, key, { status: 'QUEUED', lastError: e.message }));
+      commit(patchEntry(queueRef.current, key, { status: 'QUEUED', lastError: e.message }));
       say('err', `Network error (kept queued for retry): ${e.message}`);
       return null;
     }
@@ -314,18 +328,18 @@ export default function App() {
     flushingRef.current = true;
     try {
       // FIFO: always take the oldest QUEUED entry after each completion.
+      const commit = (q: QueuedMutation[]) => { queueRef.current = q; setQueue(q); };
       for (;;) {
         const entry = queueRef.current.find((q) => q.status === 'QUEUED');
         if (!entry) break;
-        setQueue((q) => patchEntry(q, entry.idempotencyKey, { status: 'SYNCING', attempts: entry.attempts + 1 }));
+        commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'SYNCING', attempts: entry.attempts + 1 }));
         try {
-          const r = await apiDetailed(entry.role || role, entry.method, entry.path, entry.body, entry.idempotencyKey, undefined, entry.authHeader);
-          if (r.status === 409) setQueue((q) => patchEntry(q, entry.idempotencyKey, { status: 'CONFLICT', lastError: `${r.data.errorCode}: ${r.data.message}` }));
-          else if (r.status >= 400) setQueue((q) => patchEntry(q, entry.idempotencyKey, { status: 'FAILED', lastError: `${r.status} ${r.data.errorCode || ''}` }));
-          else setQueue((q) => removeEntry(q, entry.idempotencyKey));
+          const r = await apiDetailed(entry.role || role, entry.method, entry.path, entry.body, entry.idempotencyKey, undefined, entry.authHeaders);
+          if (r.status === 409) commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'CONFLICT', lastError: `${r.data.errorCode}: ${r.data.message}` }));
+          else if (r.status >= 400) commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'FAILED', lastError: `${r.status} ${r.data.errorCode || ''}` }));
+          else commit(removeEntry(queueRef.current, entry.idempotencyKey));
         } catch (e: any) {
-          // Network down: keep the entry queued so a later flush can retry it.
-          setQueue((q) => patchEntry(q, entry.idempotencyKey, { status: 'QUEUED', lastError: e.message }));
+          commit(patchEntry(queueRef.current, entry.idempotencyKey, { status: 'QUEUED', lastError: e.message }));
           break;
         }
       }
@@ -499,6 +513,16 @@ export default function App() {
     applyToken(jwtDraft.trim(), null);
     say('info', jwtDraft.trim() ? 'JWT applied.' : 'JWT cleared.');
     refreshAll();
+  }
+  function refreshQueuedAuth(entry: QueuedMutation): QueuedMutation[] {
+    const cur = queueRef.current;
+    const captured = decodeJwtClaims(entry.authHeaders?.authorization?.replace(/^Bearer /, '') || null);
+    const current = decodeJwtClaims(localStorage.getItem(ACTIVE_TOKEN_KEY));
+    if (captured?.sub && current?.sub && captured.sub === current.sub && entry.authHeaders) {
+      const h = authHeaders(entry.role || role);
+      return patchEntry(cur, entry.idempotencyKey, { status: 'QUEUED', authHeaders: { ...entry.authHeaders, authorization: h.authorization } });
+    }
+    return patchEntry(cur, entry.idempotencyKey, { status: 'QUEUED' });
   }
   function switchUser(u: string) {
     localStorage.setItem('garmahat:demo-user', u);
@@ -1007,7 +1031,7 @@ export default function App() {
                   )}
                   {q.status === 'FAILED' && (
                     <>
-                      <button className="secondary" style={{ marginLeft: 8 }} onClick={() => setQueue((cur) => patchEntry(cur, q.idempotencyKey, { status: 'QUEUED' }))}>Retry</button>
+                      <button className="secondary" style={{ marginLeft: 8 }} onClick={() => { const fresh = refreshQueuedAuth(q); queueRef.current = fresh; setQueue(fresh); }}>Retry</button>
                       <button className="secondary" style={{ marginLeft: 6 }} onClick={() => setQueue((cur) => removeEntry(cur, q.idempotencyKey))}>Dismiss</button>
                     </>
                   )}
@@ -1035,7 +1059,7 @@ export default function App() {
                         <input inputMode="numeric" maxLength={4} style={{ width: 90 }} placeholder="from hub staff"
                           value={pinByClaim[c.claimId] || ''} onChange={(e) => setPinByClaim((m) => ({ ...m, [c.claimId]: e.target.value }))} />
                       </label>
-                      <button onClick={() => doPickup(c)}>Confirm pickup</button>
+                      <button onClick={() => doPickup(c)} disabled={!/^\d{4}$/.test(pinByClaim[c.claimId] || '')}>Confirm pickup</button>
                       <button className="secondary" onClick={() => doCancel(c)}>Cancel Claim (No Penalty)</button>
                       {(extendedByClaim[c.claimId] ?? c.extensionCount ?? 0) >= 1
                         ? <span className="extended-badge" title="Lease extension already used">Extended (1/1)</span>
